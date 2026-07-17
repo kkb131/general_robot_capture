@@ -352,7 +352,13 @@ class HeadsetCamSink:
             return {"ok": self._error is None, "stream": self.stream_name,
                     "frames": 0, "active": False, "error": self._error}
 
-        nominal_fps = float(self._config.get("fps") or 30.0)
+        # cam_config 미수신 시 실측 median dt 로 nominal fps 추정
+        nominal_fps = self._config.get("fps")
+        if not nominal_fps and len(self._t_ns) > 1:
+            median_dt = float(np.median(np.diff(
+                np.asarray(self._t_ns, dtype=np.int64))))
+            nominal_fps = 1e9 / median_dt if median_dt > 0 else 30.0
+        nominal_fps = float(nominal_fps or 30.0)
         _write_video_ts(self._out_dir / (self.stream_name + "_ts.parquet"),
                         self._t_ns)
         meta = {"source": "headset", "clock": "xr",

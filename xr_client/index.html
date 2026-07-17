@@ -40,9 +40,12 @@
   <h1>XR capture client (Stage 0 ENV-A)</h1>
   <p class="muted">
     WebXR 'local' reference space(=월드 프레임 W) 기준으로 head/wrist/hand pose 를
-    매 프레임 A2 프로토콜(JSON)로 WS(8765) 송신. bridge → recorder 가 canonical
-    에피소드로 기록. URL 쿼리: <code>?ws=ws://localhost:8765/ws</code> 재정의 가능
-    (wss 폴백 시 <code>?ws=wss://localhost:8765/ws</code>).
+    매 프레임 A2 프로토콜(JSON)로 WS(8765) 송신. 헤드셋 전면 카메라(§4)는
+    /cam 바이너리 채널로 병행 송신. bridge → recorder 가 canonical 에피소드로
+    기록. 이 페이지는 <b>plain HTTP</b>(http://localhost:8443) — Galaxy XR 은
+    self-signed HTTPS 거부, localhost 는 secure context 예외.
+    URL 쿼리: <code>?ws=</code> <code>?cam=0|index|label</code>
+    <code>?cam_w=800</code> <code>?cam_fps=30</code> <code>?cam_q=0.7</code>
   </p>
   <p class="warn">
     수집 체크리스트(A5): 에피소드 시작/종료 시 태그 보드 응시 ·
@@ -60,7 +63,28 @@
 
   <h2>3. Live log</h2>
   <pre id="live">(no active session)</pre>
+
+  <h2>4. Headset camera (전면 passthrough — R1-①)</h2>
+  <p class="muted">
+    Probe → 권한 승인 (Quest: "Headset cameras" 사이트 권한, HOS v77+ /
+    Galaxy XR: 카메라 권한) → <b>프리뷰가 아바타가 아닌 실제 passthrough
+    영상인지 육안 확인</b> → Start. 프로브 결과는 camera_probe 이벤트로
+    호스트에 기록됨 (T-A6 ADR 증거).
+  </p>
+  <button id="btn-cam-probe">Probe camera (권한 요청 + 프리뷰)</button>
+  <button id="btn-cam-start">Start camera streaming</button>
+  <button id="btn-cam-stop" class="danger">Stop camera</button>
+  <video id="cam-preview" muted playsinline
+         style="width:100%;max-width:480px;background:#000;border:1px solid #333;
+                border-radius:6px;margin:8px 0"></video>
+  <pre id="cam-hud">(camera idle)</pre>
 </main>
 <script src="capture.js"></script>
+<script src="cam_capture.js"></script>
+<script>
+  document.getElementById('btn-cam-probe').onclick = () => camCapture.probeFull();
+  document.getElementById('btn-cam-start').onclick = () => camCapture.start();
+  document.getElementById('btn-cam-stop').onclick  = () => camCapture.release();
+</script>
 </body>
 </html>

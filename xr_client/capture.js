@@ -121,6 +121,8 @@ async function runAuto() {
   autoLog('immersive-ar: ' + arOK, arOK ? 'ok' : 'fail');
   $btnVR.disabled = !vrOK;
   $btnAR.disabled = !arOK;
+  // 헤드셋 카메라 무권한 프로브 (cam_capture.js — 결과는 camera_probe 이벤트로)
+  if (window.camCapture) window.camCapture.probeQuick();
 }
 
 // ── 세션 ──────────────────────────────────────────────────────────────
@@ -140,10 +142,15 @@ async function startSession(mode) {
     if (!gl) { liveLog('FAIL: webgl2 unavailable'); return; }
     await gl.makeXRCompatible();
 
+    // ?xrcam=1: WebXR camera-access 프로브용 (전략 B — 두 타깃 기기 모두
+    // 미지원 확인됨, enabledFeatures 리포트만. cam_capture.js 참조)
+    const optionalFeatures = ['hand-tracking'];
+    if (URL_PARAMS.get('xrcam') === '1') optionalFeatures.push('camera-access');
     xrSession = await navigator.xr.requestSession(mode, {
-      optionalFeatures: ['hand-tracking'],
+      optionalFeatures: optionalFeatures,
     });
     liveLog('session started: ' + mode);
+    if (window.camCapture) window.camCapture.notifySession(true, xrSession);
     xrSession.updateRenderState({ baseLayer: new XRWebGLLayer(xrSession, gl) });
 
     // W = 'local' 고정. 실패 시 세션 중단 (폴백 금지 — 스키마 §2.2).
@@ -181,6 +188,7 @@ async function startSession(mode) {
     });
     xrSession.addEventListener('end', () => {
       liveLog(`session ended (frames=${frameCount} ws.sent=${wsSent})`);
+      if (window.camCapture) window.camCapture.notifySession(false, null);
       xrSession = null; xrRefSpace = null; gl = null;
       $btnVR.disabled = false; $btnAR.disabled = false; $btnEnd.disabled = true;
       runAuto();

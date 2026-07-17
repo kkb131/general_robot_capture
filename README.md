@@ -12,16 +12,23 @@
 ## 아키텍처 (스펙 A0)
 
 ```
-[Galaxy XR]                         [Host PC]
- xr_client/ (WebXR, https:8443) ──ws:8765 (adb reverse)──▶ host/bridge.py
-   head/wrist/hand @60–90Hz                                  │ t_host_ns 스탬프
-   pinch, 이벤트, sync_pong                                  ▼ ZMQ PUB :5556
-                                                     host/recorder.py ──▶ 에피소드 디렉토리
-                                                       ▲ ZMQ REP :5557        (crash-safe)
+[Galaxy XR / Meta Quest]            [Host PC]
+ xr_client/ (WebXR, http:8443) ──ws:8765/ws (adb reverse)──▶ host/bridge.py
+   head/wrist/hand @60–90Hz          │                        │ t_host_ns 스탬프
+   pinch, 이벤트, sync_pong          │                        ▼ ZMQ PUB :5556
+ 전면카메라 getUserMedia ──ws:8765/cam (JPEG+t_xr_ns)──▶     (frame/event/sync/cam)
+   (R1-① 주력, cam_capture.js)                       host/recorder.py ──▶ 에피소드
+                                                       │ HeadsetCamSink → video/ego_main.*
+                                                       ▲ ZMQ REP :5557   (crash-safe)
                                                      host/session_manager.py (CLI)
-[외부 카메라 (R1-③)] ── USB ──▶ host/cam_recorder.py ──▶ video/ + ts parquet
+[외부 카메라 (R1-③ 폴백)] ── USB ──▶ host/cam_recorder.py ──▶ video/external.*
                                  host/apriltag_pipeline.py ──▶ registration/
 ```
+
+주의: 서빙은 **plain HTTP** — Galaxy XR Chrome 은 self-signed HTTPS 를
+거부한다(경고 화면 없이 ERR_EMPTY_RESPONSE; `src/xr_teleop/docs/
+xr_teleoperate_setup_issues.md` §1.10-11). `http://localhost` 는 W3C secure
+context 예외라 WebXR·getUserMedia 모두 정상 동작한다.
 
 ## 설치
 
@@ -38,17 +45,29 @@ Docker (실수집 환경): `GIT_SHA=$(git rev-parse HEAD) docker compose -f dock
 # T0. 헤드셋 USB 연결 → adb 디버깅 승인 → 확인
 adb devices        # state=device 여야 함
 
-# T1. HTTPS 서빙 + adb reverse (8443/8765)
+# T1. HTTP 서빙 + adb reverse (8443/8765)
 python3 -m tools.serve_client --adb
 
-# T2. bridge (WS → ZMQ, 클럭 동기 자동)
+# T2. bridge (WS → ZMQ, 클럭 동기 자동, /cam 채널 포함)
 python3 -m host.bridge
 
-# T3. recorder (+ 외부 카메라 채택 시 --cam uvc:0 또는 realsense)
+# T3. recorder — 헤드셋 캠은 자동 수신(video/ego_main.*).
+#   외부 카메라 병행 시 --cam uvc:0 (video/external.*),
+#   헤드셋 캠 불가 기기 폴백: --cam uvc:0 --cam-name ego_main
 python3 -m host.recorder --out data/episodes
 
-# 헤드셋: Chrome → https://localhost:8443/ → 인증서 경고 수락 → Enter AR
+# 헤드셋: Chrome → http://localhost:8443/ → Enter AR
 #   HUD 에 tx=…/s, ws=open 확인
+#
+# ── 전면 카메라 (R1-①) ──
+#   §4 "Probe camera" → 권한 승인
+#     · Quest: HOS v77+, "Headset cameras" 사이트 권한 승인 (단일 사이트 제한
+#       — 다른 사이트가 카메라 점유 중이면 NotReadableError)
+#     · Galaxy XR: 카메라 권한 승인 후 ★프리뷰가 아바타(Likeness)가 아닌
+#       실제 passthrough 영상인지 육안 확인★ (아니면 ?cam=<index|label> 변경)
+#   → "Start camera streaming" → cam HUD 에 tx 카운트 확인
+#   프로브 결과는 camera_probe 이벤트로 에피소드에 기록됨 (T-A6 ADR 증거)
+#   URL 튜닝: ?cam_w=800&cam_fps=30&cam_q=0.7 (기본 ≈1.5–4MB/s)
 
 # T4. 세션 제어
 python3 -m host.session_manager start --task pick_and_place --operator op01 --hints on

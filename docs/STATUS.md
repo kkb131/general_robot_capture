@@ -11,7 +11,7 @@
 | T-A3 bridge + recorder | ✅ 완료 | `host/bridge.py`, `host/recorder.py` | **합성 1분 스트림 → validator 100% 통과** (`test_e2e_synthetic.py`, @slow 60초 공식판), 크래시 복구/격리 | — |
 | T-A4 session_manager | ✅ 완료 | `host/session_manager.py` | 연속 3세션 ID 무충돌, P7 힌트 metadata 기록 | — |
 | T-A5 clock_sync | ✅ 완료 | `host/clock_sync.py` (bridge 자동실행) | 오프셋 복원 <1ms, RTT 스파이크 강건성, 3회 편차 리포트 | 실기 3회 측정 편차 보고 (DoD §5-3) |
-| T-A6 영상 경로 (R1) | 🟡 ③ 구현 완료 | `host/cam_recorder.py` (UVC/RealSense/파일) | 프레임수==ts행수, 드랍 리포트 | **ADR 작성**: ①네이티브 API 조사·②scrcpy 검증 스파이크 후 결정 문서화 |
+| T-A6 영상 경로 (R1) | 🟢 ①(브라우저 gUM) 주력 + ③ 폴백 구현 | `xr_client/cam_capture.js` + bridge `/cam` + `HeadsetCamSink` (헤드셋 캠 → video/ego_main.*), `CamRecorder` (외부 → video/external.*, `--cam-name ego_main` 폴백) | 프레이밍/3-part/싱크/E2E(XR 클럭 직접 정렬) | 실기 프로브 → `camera_probe` 이벤트가 ADR 증거 자동 생성. Quest=gUM 공식 지원(HOS v77+), Galaxy XR=미확인(아바타 함정 — 프리뷰 육안 확인) |
 | T-A7 apriltag_pipeline | ✅ 코드 완료 | `host/apriltag_pipeline.py`, `tools/make_tag_board.py`, `assets/tag_board/` | 4태그 검출, 재투영 <1px, 레이아웃 정합, 영상 e2e | 실카메라 내참 캘리브레이션 (`calibrate` 서브커맨드), 보드 인쇄·실측 |
 | T-A8 QC + 뷰어 | ✅ 완료 | `host/qc.py` (HTML), `tools/replay_viz.py` (rerun) | 리포트 생성/판정/JSON, 뷰어 가드 임포트 | 실캡처 1개로 뷰어 확인 (rerun-sdk 설치) |
 | T-A9 실수집 캠페인 | ⬜ 실기 전용 | (런북: README.md) | — | pick&place 5+ 에피소드, QC 통과분 ENV-B 인계 |
@@ -33,11 +33,34 @@
    (`apriltag_pipeline.estimate_tag_pose`, 테스트로 고정).
 7. **외부 카메라 태그 관측은 T_cam_tag** — sidecar meta 에
    `reference_frame: "camera"` 명시. W 연결은 T-A6 ADR 의 결정 사항.
+8. **서빙은 plain HTTP** (2026-07-17 변경) — Galaxy XR Chrome 은 self-signed
+   HTTPS 를 SAN+EKU 추가해도 거부 (xr_teleop setup_issues §1.10-11 실증).
+   `http://localhost` 는 secure context 예외로 WebXR·getUserMedia 정상.
+   스펙 01 의 "HTTPS 서빙" 문구는 자체 전제("Gate 1 검증 워크플로우
+   재사용")와 모순 — 본 편차가 검증된 워크플로우다. `--ssl` 은 PC 전용.
+9. **헤드셋 캠 타임스탬프 = rVFC captureTime** (presentationTime 은 파이프
+   라인 지연 수십 ms 포함). captureTime 은 performance.now() 타임라인 =
+   pose t_xr_ns 와 동일 클럭 → **pose·영상 정렬에 clock_sync 불필요**
+   (외부 카메라 host 클럭 대비 핵심 이점). 사용 소스는 `ts_source` 로
+   probe/cam_config/sidecar meta 에 전파.
+10. **WebXR camera-access 는 프로브만** — Quest(명시 미지원)·Galaxy XR
+    (지원 목록 부재) 모두 불가 확인, API 자체가 폰(ARCore) 전용 설계.
+    `?xrcam=1` 로 enabledFeatures 리포트만. 헤더 source 바이트로 확장 여지.
+11. **video 스트림 다중화**: `video/<name>.{mp4,_ts.parquet,.meta.json}` —
+    ego_main=헤드셋(clock:"xr"), external=외부(clock:"host"). 클럭 도메인은
+    sidecar 가 선언 (canonical_schema README clarification #10).
 
 ## 실기 검증 순서 (헤드셋 도착 후 W1 체크)
 
-1. `python3 -m tools.serve_client --adb` → 헤드셋 Chrome 접속
+1. `python3 -m tools.serve_client --adb` → 헤드셋 Chrome `http://localhost:8443/`
 2. `python3 -m tools.stream_stats --listen 8765 --duration 60 --hz 72`
    → R2 판정 (60–90Hz 미달 시 native OpenXR 전환 검토)
 3. bridge+recorder 기동 → 세션 1회 → `stop` 의 QC 요약 + clock_sync.json 확인
 4. 동일 세션 3회 재동기 편차: `python3 -m host.clock_sync --replay <에피소드들>/clock_sync.json`
+5. **전면 카메라 (기기별 판정 — camera_probe 가 ADR 증거)**:
+   - Probe → 권한 → 프리뷰 육안 확인 (Galaxy XR: 아바타 여부!) → Start
+   - immersive-ar 진입 후 1초 뒤 `session_start+1s` 프로브에서 트랙 생존
+     확인 (배타 접근이면 track_ended — 그 사실 자체가 ADR 데이터)
+   - `ts_source` 가 capture 인지 (아니면 presentationTime 지연 수십 ms 감수)
+   - 손 흔들며 캡처 → wrist pose 움직임 vs 영상 움직임 타임스탬프 정합 확인
+   - gUM 불가 기기: `--cam uvc:0 --cam-name ego_main` 폴백으로 전환

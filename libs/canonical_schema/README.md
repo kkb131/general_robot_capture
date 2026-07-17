@@ -62,6 +62,17 @@ p = synthetic.write_synthetic_episode(root, synthetic.SyntheticSpec(duration_s=1
 9. **registration/apriltag_obs.parquet**: `t_ns:int64, tag_id:int16,
    px..qw:float64, reproj_err_px:float32`. 관측 기준 프레임(카메라 vs W)은
    sidecar `apriltag_obs.meta.json` 에 기록 (외부 카메라 채택 시 T_cam_tag 임에 유의).
+10. **video 다중 스트림 + 클럭 도메인**: `video/` 아래 스트림별
+    `<name>.mp4` + `<name>_ts.parquet`(VIDEO_TS 스키마) + `<name>.meta.json`.
+    sidecar meta 가 `clock: "xr"|"host"` 를 선언한다 —
+    - `ego_main`(정본 에고 영상, 헤드셋 전면 카메라): **clock:"xr"**
+      (rVFC captureTime, pose 의 t_ns 와 동일 타임라인 → 정렬 직접)
+    - `external`(외부 카메라 폴백): **clock:"host"** (monotonic_ns → 정렬은
+      clock_sync.json 경유)
+    validator 는 `video/*_ts.parquet` 를 일괄 검사(스키마/단조성/mp4 짝)하고
+    meta 의 clock 을 note 로 남긴다. mp4 는 재생용 컨테이너일 뿐이며
+    **ts parquet 이 시간의 원본**이다 (nominal fps 와 실제 도착 간격의
+    차이는 정상).
 
 ## 크래시 안전 계약
 

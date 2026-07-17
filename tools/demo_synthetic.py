@@ -28,6 +28,7 @@ from tools.fake_xr_client import run_fake_client
 async def _run(cfg: CaptureConfig, spec: SyntheticSpec) -> dict:
     bridge = Bridge(cfg)
     await bridge.start()
+    await asyncio.sleep(0.3)   # ZMQ PUB-SUB 구독 전파 (slow-joiner 회피)
     url = "ws://127.0.0.1:%d/ws" % bridge.ws_port
     print("[demo] bridge up at %s" % url)
     try:

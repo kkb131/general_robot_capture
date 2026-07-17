@@ -1,10 +1,12 @@
 # WS 메시지 프로토콜 (A2) — xr_client ↔ bridge
 
 스펙 `docs/01 spec capture app.md` §A2 의 구현 정의. 파이썬 측 단일 정의처는
-`host/protocol.py`, JS 측은 `capture.js` — 세 곳은 항상 함께 수정한다.
+`host/protocol.py`, JS 측은 `capture.js`/`cam_capture.js` — 항상 함께 수정한다.
 
 - 전송: WebSocket text frame, 메시지당 JSON 1개 (`ws://localhost:8765/ws`,
-  adb reverse 터널). wss 폴백: bridge `--ssl` + `?ws=wss://localhost:8765/ws`.
+  adb reverse 터널). 페이지는 plain HTTP(8443) — localhost secure context
+  예외로 WebXR/getUserMedia 동작 (Galaxy XR 은 self-signed HTTPS 거부,
+  xr_teleop setup_issues §1.10-11).
 - 시간: `t_xr_ns` = 헤드셋 `performance.now()*1e6` (ns, **페이지 로드 기준
   monotonic** — epoch 이 리로드마다 리셋되므로 bridge 가 WS 연결마다 클럭
   동기를 재실행한다). bridge 는 수신 즉시 `t_host_ns`(호스트 monotonic ns)를
@@ -70,3 +72,54 @@ client → bridge: {"type": "sync_pong", "t_xr_ns": ..., "nonce": "ab12cd34"}
 ```
 
 bridge 가 `client_hello` 이벤트로 변환 → recorder 가 metadata.device 에 반영.
+
+## 5. /cam 바이너리 채널 (헤드셋 전면 카메라 — R1-①)
+
+pose WS 와 **별도 WebSocket** `ws://localhost:8765/cam` (JPEG 대용량으로 인한
+head-of-line 블로킹 방지). 클라이언트는 `cam_capture.js`, 서버 파싱은
+`host/protocol.py` (`pack_cam_frame`/`parse_cam_frame`).
+
+### BINARY 프레임 (클라이언트 → 호스트)
+
+| offset | 타입 | 필드 |
+|---|---|---|
+| 0 | u8 | version = 1 |
+| 1 | u8 | source (0=getUserMedia, 1=xr_camera_access, 255=fake) |
+| 2 | u16 LE | seq (송신 프레임 카운터, wrap) |
+| 4 | i64 LE | t_xr_ns |
+| 12.. | bytes | JPEG |
+
+- **t_xr_ns = rVFC `metadata.captureTime` 우선** (없으면 presentationTime →
+  wallclock; 사용된 소스는 `ts_source` 로 전파). captureTime 은
+  performance.now() 타임라인 = pose 의 t_xr_ns 와 **같은 클럭** —
+  pose·영상 정렬에 clock_sync 불필요 (외부 카메라 대비 핵심 이점).
+- bridge 는 수신 즉시 `t_host_ns` 부착 → ZMQ 3-part
+  `[b"cam", meta_json{seq,t_xr_ns,t_host_ns,source,n_bytes}, jpeg]` →
+  recorder 의 `HeadsetCamSink` 가 `video/ego_main.mp4` + `ego_main_ts.parquet`
+  + `ego_main.meta.json`(clock:"xr") 기록.
+- 배압: 클라이언트는 인코딩 1개 in-flight(초과분 드랍) +
+  `ws.bufferedAmount > 2MB` 시 skip. 카운터는 cam_stats 로 보고.
+
+### TEXT 메시지 (같은 /cam 소켓)
+
+```json
+{"type": "cam_config", "t_xr_ns": ..., "width": 800, "height": 600,
+ "fps": 30, "ts_source": "capture", "label": "...", "settings": {...}}
+{"type": "cam_stats", "t_xr_ns": ..., "sent": 300, "skip_inflight": 2,
+ "skip_buffer": 0, "errors": 0}
+```
+
+bridge 가 event 토픽으로 재발행 → events.jsonl 에 기록. cam_config 는
+sink 의 sidecar meta 필드가 된다.
+
+### camera_probe 이벤트 (pose WS 경유 — T-A6 ADR 증거)
+
+기능 탐지 결과. phase: `initial`(무권한) / `permission`(gUM 시도 후) /
+`session_start` / `session_start+1s` / `session_end` / `track_mute` /
+`track_ended`. 주요 필드: `secure_context`, `media_devices_api`,
+`devices[{label}]`, `gum{ok, error_name(NotAllowed=정책|NotFound=부재|
+NotReadable=점유), label, settings}`, `rvfc_supported`,
+`capture_time_available`, `ts_source`, `xr_camera_access{...}`,
+트랙 생존 상태(immersive 동시성 판별). recorder 는 start 이전의 최신
+프로브를 캐시했다가 에피소드 events.jsonl 에 재기록하고
+metadata.device.camera 로 요약한다.
