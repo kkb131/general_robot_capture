@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>general_robot_capture — XR capture client</title>
+<style>
+  html, body {
+    margin: 0; padding: 0;
+    background: #0a0a0a; color: #e8e8e8;
+    font-family: -apple-system, "Helvetica Neue", Arial, sans-serif;
+    font-size: 20px; line-height: 1.45;
+  }
+  main { max-width: 900px; padding: 16px 20px 64px; margin: 0 auto; }
+  h1 { font-size: 26px; margin: 4px 0 12px; color: #ffd866; }
+  h2 { font-size: 22px; margin: 24px 0 8px; color: #a9dc76;
+       border-bottom: 1px solid #333; padding-bottom: 4px; }
+  pre {
+    background: #161616; border: 1px solid #2a2a2a; border-radius: 6px;
+    padding: 12px 14px; white-space: pre-wrap; word-break: break-all;
+    font-size: 17px; line-height: 1.4; max-height: 50vh; overflow-y: auto;
+  }
+  button {
+    display: block; width: 100%; margin: 8px 0; padding: 14px 16px;
+    background: #1f6feb; color: white; border: 0; border-radius: 6px;
+    font-size: 20px; font-weight: 600; cursor: pointer;
+  }
+  button:disabled { background: #333; color: #777; cursor: not-allowed; }
+  button.danger { background: #b62324; }
+  button.alt { background: #6a4cff; }
+  button.mark { background: #b8860b; }
+  .ok   { color: #a9dc76; font-weight: 700; }
+  .fail { color: #ff6188; font-weight: 700; }
+  .warn { color: #ffd866; }
+  .muted{ color: #888; }
+</style>
+</head>
+<body>
+<main>
+  <h1>XR capture client (Stage 0 ENV-A)</h1>
+  <p class="muted">
+    WebXR 'local' reference space(=월드 프레임 W) 기준으로 head/wrist/hand pose 를
+    매 프레임 A2 프로토콜(JSON)로 WS(8765) 송신. bridge → recorder 가 canonical
+    에피소드로 기록. URL 쿼리: <code>?ws=ws://localhost:8765/ws</code> 재정의 가능
+    (wss 폴백 시 <code>?ws=wss://localhost:8765/ws</code>).
+  </p>
+  <p class="warn">
+    수집 체크리스트(A5): 에피소드 시작/종료 시 태그 보드 응시 ·
+    tracking_reset 발생 시 즉시 재촬영 · 시작 자세는 힌트(P7)에 따라 다양화.
+  </p>
+
+  <h2>1. Auto diagnostic</h2>
+  <pre id="auto">running...</pre>
+
+  <h2>2. Session</h2>
+  <button id="btn-ar" class="alt" disabled>Enter AR (pass-through) — 권장</button>
+  <button id="btn-vr" disabled>Enter VR</button>
+  <button id="btn-mark" class="mark">user_mark 이벤트 송신</button>
+  <button id="btn-end" class="danger" disabled>End session</button>
+
+  <h2>3. Live log</h2>
+  <pre id="live">(no active session)</pre>
+</main>
+<script src="capture.js"></script>
+</body>
+</html>

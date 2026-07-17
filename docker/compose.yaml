@@ -1,0 +1,25 @@
+# capture-env compose (스펙 T-A1)
+# 기동: docker compose -f docker/compose.yaml up -d --build
+# 검증: docker compose exec capture adb devices
+#       curl -k https://localhost:8443
+services:
+  capture:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      args:
+        GIT_SHA: "${GIT_SHA:-unknown}"
+    container_name: capture-env
+    # USB 패스스루 (adb + 외부 카메라). udev 이벤트로 장치가 나중에 붙는
+    # 경우를 위해 /dev/bus/usb 전체 마운트 (d405 교훈: 스냅샷 함정 회피)
+    privileged: true
+    volumes:
+      - /dev/bus/usb:/dev/bus/usb
+      - ../data:/data/episodes
+      - ../certs:/app/certs
+    ports:
+      - "8443:8443"   # HTTPS xr_client
+      - "8765:8765"   # WS bridge
+    environment:
+      CAPTURE_DATA_DIR: /data/episodes
+    command: bash -c "sleep infinity"
