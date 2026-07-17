@@ -50,6 +50,28 @@
     ego_main=헤드셋(clock:"xr"), external=외부(clock:"host"). 클럭 도메인은
     sidecar 가 선언 (canonical_schema README clarification #10).
 
+## 실기 검증 결과 — Meta Quest 3 (2026-07-18, R1-① 1차 판정)
+
+episode_20260718_005833_2450fc (Quest 3, OculusBrowser 149) 실측:
+
+| 항목 | 결과 |
+|---|---|
+| pose 스트림 | ✅ **90Hz, 20.4초 1837프레임, QC PASSED** — R2(60–90Hz) 충족 |
+| 양손 트래킹 | ✅ hand 25조인트 valid 1.00 |
+| 클럭 동기 | ✅ mad 0.02ms, 재동기 2회 |
+| gUM passthrough | ✅ **"camera 2, facing back" 800×600@30 접근 성공** |
+| rVFC captureTime | ✅ 제공됨 (`ts_source: "capture"`) |
+| immersive 중 트랙 생존 | ✅ session_start+1s 에서 live/unmuted — 배타 접근 아님 |
+| **immersive 중 인코딩** | ❌ **메인스레드 JPEG 인코딩이 0.3fps 로 붕괴** — 세션 진입 시 2D 페이지 백그라운드 스로틀링 (cam_stats: skip_inflight 초당 +36, JPEG 1장 ~3초) |
+
+→ 대응: **워커 파이프라인** (`cam_worker.js`) — MediaStreamTrackProcessor 의
+VideoFrame 스트림을 Worker 로 transfer, 스케일/JPEG/WS 송신 전체를 워커에서
+수행 (페이지 가시성 무관). 타임스탬프는 VideoFrame.timestamp 를 첫 프레임에서
+페이지 타임라인에 앵커 (`ts_source: "videoframe_anchor"`, 절대 바이어스
+≤~50ms — 프레임 간 간격은 카메라 클럭 그대로). rVFC 메인 경로는
+MSTP 미지원 브라우저 폴백으로 유지 (`?cam_pipeline=main` 강제 가능).
+Galaxy XR 판정은 미실시 (다음 실기).
+
 ## 실기 검증 순서 (헤드셋 도착 후 W1 체크)
 
 1. `python3 -m tools.serve_client --adb` → 헤드셋 Chrome `http://localhost:8443/`

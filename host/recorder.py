@@ -40,6 +40,32 @@ from .config import CaptureConfig
 log = logging.getLogger("recorder")
 
 
+def _device_model_from_ua(ua: str) -> str:
+    """User-Agent → 헤드셋 모델 추정 (실측: Quest 3 UA 에 'Quest 3' 포함)."""
+    for token, model in (("Quest 3S", "Meta Quest 3S"),
+                         ("Quest 3", "Meta Quest 3"),
+                         ("Quest", "Meta Quest"),
+                         ("SM-I610", "Galaxy XR"),
+                         ("Android XR", "Galaxy XR")):
+        if token in ua:
+            return model
+    return "unknown-headset"
+
+
+def _port_holder(endpoint: str) -> str:
+    """tcp://host:port 점유 프로세스 조회 (ss -tlnp) — 에러 안내용."""
+    try:
+        port = endpoint.rsplit(":", 1)[1]
+        out = subprocess.check_output(["ss", "-tlnp"], text=True,
+                                      stderr=subprocess.DEVNULL)
+        for line in out.splitlines():
+            if ":" + port + " " in line and "LISTEN" in line:
+                return line.strip()
+    except (subprocess.SubprocessError, OSError, IndexError):
+        pass
+    return "(조회 실패 — ss -tlnp | grep %s 로 직접 확인)" % endpoint
+
+
 def _capture_env_commit() -> str:
     env = os.environ.get("CAPTURE_ENV_COMMIT")
     if env:
@@ -90,10 +116,12 @@ class Recorder:
         except zmq.ZMQError as e:
             log.error(
                 "제어 포트 bind 실패 (%s): %s\n"
-                "  → 이미 다른 recorder(또는 demo_synthetic)가 실행 중일 가능성.\n"
-                "  확인: ps aux | grep -E 'host.recorder|demo_synthetic'\n"
-                "  종료 후 재시도하거나 --ctrl 로 다른 포트 지정.",
-                self.cfg.zmq_ctrl, e)
+                "  ── 이 포트(5557)는 recorder 전용입니다. bridge 는 8765/5556\n"
+                "     만 사용하므로 점유자는 이전 recorder/demo_synthetic 잔존\n"
+                "     프로세스입니다. 현재 점유자:\n"
+                "  %s\n"
+                "  → 해당 pid 를 kill 후 재시도하거나 --ctrl 로 다른 포트 지정.",
+                self.cfg.zmq_ctrl, e, _port_holder(self.cfg.zmq_ctrl))
             sub.close(0)
             rep.close(0)
             raise SystemExit(1)
@@ -141,9 +169,10 @@ class Recorder:
             hello = doc.get("client_hello")
             if hello and not self._device_info:
                 detail = hello.get("detail") or {}
+                ua = detail.get("ua", "")
                 self._device_info = {
-                    "model": "Galaxy XR",
-                    "ua": detail.get("ua", ""),
+                    "model": _device_model_from_ua(ua),
+                    "ua": ua,
                     "app_version": detail.get("app_version", "")}
             probe = doc.get("camera_probe")
             if probe and self._last_camera_probe is None:
@@ -203,8 +232,9 @@ class Recorder:
         name = doc.get("name", "")
         if name == "client_hello":
             detail = doc.get("detail") or {}
-            self._device_info = {"model": "Galaxy XR",
-                                 "ua": detail.get("ua", ""),
+            ua = detail.get("ua", "")
+            self._device_info = {"model": _device_model_from_ua(ua),
+                                 "ua": ua,
                                  "app_version": detail.get("app_version", "")}
         elif name == "camera_probe":
             # 프로브는 보통 start 이전 발생 → 캐시 후 _start 에서 재기록

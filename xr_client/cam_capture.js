@@ -60,6 +60,11 @@
   let stats = { sent: 0, skip_inflight: 0, skip_buffer: 0, errors: 0 };
   let lastStatsSend = 0;
   let canvas = null, ctx = null, outW = 0, outH = 0;
+  // 워커 파이프라인 (Quest 실측: immersive 중 메인스레드 인코딩이 0.3fps 로
+  // 붕괴 → MediaStreamTrackProcessor + Worker 로 회피. cam_worker.js 참조)
+  const MSTP_OK = typeof MediaStreamTrackProcessor !== 'undefined';
+  let worker = null;
+  let pipeline = 'none';      // 'worker' | 'main' | 'none'
 
   // ── 프로브 ───────────────────────────────────────────────────────────
   async function probeQuick() {
@@ -70,6 +75,7 @@
       origin: location.origin,
       media_devices_api: !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia),
       rvfc_supported: 'requestVideoFrameCallback' in HTMLVideoElement.prototype,
+      mstp_supported: MSTP_OK,
       offscreen_canvas: typeof OffscreenCanvas !== 'undefined',
       xr_camera_access: {
         flag_requested: XRCAM,
@@ -208,7 +214,7 @@
       width: outW, height: outH,
       fps: Math.min(CAM_FPS, s.frameRate || CAM_FPS),
       ts_source: tsSource, label: track ? track.label : null,
-      settings: s,
+      settings: s, pipeline: 'main',
     }));
   }
 
@@ -219,24 +225,87 @@
       const d = await probeFull();
       if (!d.gum.ok) { camLog('카메라 없음 — 스트리밍 불가 (외부 카메라 폴백 사용)'); return; }
     }
+    const s = track.getSettings();
+    const scale = Math.min(1, CAM_W / (s.width || CAM_W));
+    outW = Math.round((s.width || CAM_W) * scale / 2) * 2;
+    outH = Math.round((s.height || CAM_W * 0.75) * scale / 2) * 2;
+
+    if (MSTP_OK && P.get('cam_pipeline') !== 'main') {
+      _startWorkerPipeline(s);
+      return;
+    }
+    // 폴백: 메인스레드 rVFC 경로 — ⚠ immersive 세션 중 극심한 스로틀링
+    camLog('⚠ MediaStreamTrackProcessor 미지원 — 메인스레드 경로 ' +
+           '(immersive 중 fps 붕괴 가능)');
     try {
       camWs = await _connectCamWs();
     } catch (e) {
       camLog('cam ws 연결 실패: ' + CAM_WS_URL);
       return;
     }
-    const s = track.getSettings();
-    const scale = Math.min(1, CAM_W / (s.width || CAM_W));
-    outW = Math.round((s.width || CAM_W) * scale / 2) * 2;
-    outH = Math.round((s.height || CAM_W * 0.75) * scale / 2) * 2;
     canvas = new OffscreenCanvas(outW, outH);
     ctx = canvas.getContext('2d');
     seq = 0;
     stats = { sent: 0, skip_inflight: 0, skip_buffer: 0, errors: 0 };
     lastStatsSend = performance.now();
     streaming = true;
+    pipeline = 'main';
     _sendCamConfig();
-    camLog(`streaming start: ${outW}x${outH} target ${CAM_FPS}fps q=${CAM_Q} → ${CAM_WS_URL}`);
+    camLog(`streaming start(main): ${outW}x${outH} target ${CAM_FPS}fps q=${CAM_Q}`);
+    _scheduleFrame();
+  }
+
+  function _startWorkerPipeline(settings) {
+    try {
+      const processor = new MediaStreamTrackProcessor({ track: track });
+      worker = new Worker('cam_worker.js');
+      worker.onmessage = (ev) => {
+        const m = ev.data;
+        if (m.type === 'stats') {
+          camLog(`[worker] tx=${m.sent} skip[thr=${m.skip_throttle} ` +
+                 `inflight=${m.skip_inflight} buf=${m.skip_buffer}] err=${m.errors}`);
+        } else if (m.type === 'error') {
+          camLog('[worker] ERROR: ' + m.message);
+        } else if (m.type === 'stopped') {
+          camLog(`[worker] stopped (sent=${m.sent})`);
+        }
+      };
+      worker.postMessage({
+        type: 'start',
+        readable: processor.readable,
+        wsUrl: CAM_WS_URL,
+        outW: outW, outH: outH, fps: CAM_FPS, quality: CAM_Q,
+        pageTimeOriginMs: performance.timeOrigin,
+        label: track.label, settings: settings,
+        tsSource: 'videoframe_anchor',
+      }, [processor.readable]);
+      streaming = true;
+      pipeline = 'worker';
+      camLog(`streaming start(worker): ${outW}x${outH} target ${CAM_FPS}fps ` +
+             `q=${CAM_Q} — immersive 세션 스로틀링 회피 경로`);
+    } catch (e) {
+      camLog('worker 파이프라인 실패(' + e.name + ') — 메인스레드 폴백');
+      worker = null;
+      streaming = false;
+      _startMainFallback();
+    }
+  }
+
+  async function _startMainFallback() {
+    try {
+      camWs = await _connectCamWs();
+    } catch (e) {
+      camLog('cam ws 연결 실패: ' + CAM_WS_URL);
+      return;
+    }
+    canvas = new OffscreenCanvas(outW, outH);
+    ctx = canvas.getContext('2d');
+    seq = 0;
+    stats = { sent: 0, skip_inflight: 0, skip_buffer: 0, errors: 0 };
+    lastStatsSend = performance.now();
+    streaming = true;
+    pipeline = 'main';
+    _sendCamConfig();
     _scheduleFrame();
   }
 
@@ -301,9 +370,17 @@
   function stopStreaming() {
     if (!streaming) return;
     streaming = false;
+    if (worker) {
+      worker.postMessage({ type: 'stop' });
+      const w = worker;
+      setTimeout(() => w.terminate(), 1500);   // 종료 통계 수신 후 정리
+      worker = null;
+      camLog('streaming stop (worker)');
+    }
     if (rvfcHandle && $preview) $preview.cancelVideoFrameCallback(rvfcHandle);
     if (camWs) { camWs.close(); camWs = null; }
-    camLog(`streaming stop (sent=${stats.sent})`);
+    if (pipeline === 'main') camLog(`streaming stop (sent=${stats.sent})`);
+    pipeline = 'none';
   }
 
   function releaseCamera() {
@@ -345,6 +422,6 @@
     probeQuick, probeFull,
     start: startStreaming, stop: stopStreaming, release: releaseCamera,
     notifySession,
-    status: () => ({ streaming, tsSource, stats: { ...stats } }),
+    status: () => ({ streaming, pipeline, tsSource, stats: { ...stats } }),
   };
 })();

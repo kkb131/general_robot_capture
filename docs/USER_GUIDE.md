@@ -144,7 +144,8 @@ episode_YYYYMMDD_HHMMSS_xxxxxx/
 
 | 증상 | 원인 | 해결 |
 |---|---|---|
-| recorder: "제어 포트 bind 실패 (5557)" | 이전 recorder/demo_synthetic 잔존 | `ps aux | grep -E 'host.recorder|demo'` → kill 후 재시작 |
+| recorder: "제어 포트 bind 실패 (5557)" | 이전 recorder/demo_synthetic 잔존 (**bridge 아님** — bridge 는 8765/5556만 사용. recorder 는 데몬이라 Ctrl+C 전까지 5557 을 계속 쥐고 있음) | 에러 메시지에 점유 프로세스가 표시됨 → 해당 pid kill 후 재시작 |
+| video 프레임이 극소수 (수십 초에 몇 장) | 구버전 메인스레드 인코딩 — immersive 세션 중 페이지 스로틀링 | 최신 코드는 워커 파이프라인 자동 사용 (cam HUD 에 `streaming start(worker)` 확인). 헤드셋 페이지 **새로고침** 후 재시도 |
 | stop 결과 `required stream is empty` | 헤드셋이 Enter AR 상태가 아니었음 | 헤드셋 Enter AR → start 부터 다시. start 시 0 Hz 경고를 확인하는 습관 |
 | video 가 안 생김 (`headset_cam.active: false`) | §4 카메라 Start 를 안 누름 / 권한 거부 / 기기 미지원 | 페이지 §4 Probe→Start. cam HUD 와 `status` 의 cam_rx_hz 확인. 미지원 기기면 외부 카메라 폴백: `recorder --cam uvc:0 --cam-name ego_main` |
 | 페이지가 안 열림 (Galaxy XR) | https 로 접속함 | **http**://localhost:8443/ (자체서명 https 는 Galaxy XR 이 거부 — 경고 화면도 없이 실패) |

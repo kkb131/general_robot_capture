@@ -89,10 +89,16 @@ head-of-line 블로킹 방지). 클라이언트는 `cam_capture.js`, 서버 파�
 | 4 | i64 LE | t_xr_ns |
 | 12.. | bytes | JPEG |
 
-- **t_xr_ns = rVFC `metadata.captureTime` 우선** (없으면 presentationTime →
-  wallclock; 사용된 소스는 `ts_source` 로 전파). captureTime 은
-  performance.now() 타임라인 = pose 의 t_xr_ns 와 **같은 클럭** —
-  pose·영상 정렬에 clock_sync 불필요 (외부 카메라 대비 핵심 이점).
+- **t_xr_ns 클럭**: pose 와 같은 performance.now() 타임라인.
+  - 기본 경로(**워커**, `cam_worker.js`): `ts_source: "videoframe_anchor"` —
+    VideoFrame.timestamp(카메라 클럭 µs)를 첫 프레임에서 페이지 타임라인에
+    앵커. 프레임 간 간격은 카메라 클럭 그대로, 절대 바이어스 ≤~50ms.
+    Quest 3 실측: immersive 세션 중 메인스레드 인코딩이 0.3fps 로 붕괴
+    (백그라운드 스로틀링) → MediaStreamTrackProcessor + Worker 로 회피.
+  - 폴백 경로(메인스레드 rVFC, `?cam_pipeline=main`): `ts_source: "capture"`
+    (`metadata.captureTime`) — 정밀하나 immersive 중 스로틀링됨.
+  어느 경로든 pose·영상 정렬에 clock_sync 불필요 (외부 카메라 대비 이점).
+  cam_config 의 `pipeline` 필드("worker"|"main")로 사용 경로 기록.
 - bridge 는 수신 즉시 `t_host_ns` 부착 → ZMQ 3-part
   `[b"cam", meta_json{seq,t_xr_ns,t_host_ns,source,n_bytes}, jpeg]` →
   recorder 의 `HeadsetCamSink` 가 `video/ego_main.mp4` + `ego_main_ts.parquet`
