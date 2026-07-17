@@ -34,6 +34,7 @@ from .constants import (
     SCHEMA_VERSION,
     STREAM_PATHS,
     TASK_LABELS,
+    VIDEO_TS_ARROW_SCHEMA,
 )
 from .transforms import quat_angle_deg
 
@@ -348,18 +349,35 @@ def validate(episode, config: Optional[QCConfig] = None) -> QCReport:
                         qc.median_dt_ms = float(np.median(dt)) / 1e6
         report.streams["grasp"] = qc
 
-    # 8. video ts 정합 (있을 때만 — mp4 프레임수 대조는 ENV-A qc.py 몫)
-    vpath = episode.path / STREAM_PATHS["ego_main_ts"]
-    if vpath.exists():
-        qc = StreamQC(name="ego_main_ts")
-        df = episode.stream("ego_main_ts")
-        qc.n_samples = int(len(df))
-        t = df["t_ns"].to_numpy(dtype=np.int64)
-        if len(t) > 1 and (np.diff(t) < 0).any():
-            qc.errors.append("t_ns not monotonic")
-        if not (episode.path / "video/ego_main.mp4").exists():
-            qc.warnings.append("ego_main_ts.parquet exists but ego_main.mp4 missing")
-        report.streams["ego_main_ts"] = qc
+    # 8. video ts 정합 — video/*_ts.parquet 전체 (다중 스트림: ego_main =
+    #    헤드셋 캠(XR 클럭), external = 외부 캠(host 클럭) 등. 클럭 도메인은
+    #    sidecar <name>.meta.json 이 선언 — clarification 참조).
+    #    mp4 프레임수 대조는 ENV-A qc.py 몫.
+    video_dir = episode.path / "video"
+    if video_dir.is_dir():
+        for ts_path in sorted(video_dir.glob("*_ts.parquet")):
+            stem = ts_path.name[: -len("_ts.parquet")]
+            qc = StreamQC(name=stem + "_ts")
+            _check_arrow_schema(ts_path, VIDEO_TS_ARROW_SCHEMA, qc)
+            if not qc.errors:
+                df = pd.read_parquet(ts_path)
+                qc.n_samples = int(len(df))
+                t = df["t_ns"].to_numpy(dtype=np.int64)
+                if len(t) > 1 and (np.diff(t) < 0).any():
+                    qc.errors.append("t_ns not monotonic")
+            if not (video_dir / (stem + ".mp4")).exists():
+                qc.warnings.append(
+                    "%s_ts.parquet exists but %s.mp4 missing" % (stem, stem))
+            meta_path = video_dir / (stem + ".meta.json")
+            if meta_path.exists():
+                try:
+                    vmeta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    qc.notes.append("clock=%s source=%s"
+                                    % (vmeta.get("clock", "?"),
+                                       vmeta.get("source", "?")))
+                except (json.JSONDecodeError, OSError):
+                    qc.warnings.append("unreadable %s.meta.json" % stem)
+            report.streams[qc.name] = qc
 
     report.passed = not report.all_errors()
     return report

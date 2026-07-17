@@ -39,7 +39,9 @@ async def _run(cfg: CaptureConfig, spec: SyntheticSpec) -> dict:
         if not started.get("ok"):
             return started
 
-        stats = await run_fake_client(url, spec)
+        cam_url = "ws://127.0.0.1:%d/cam" % bridge.ws_port
+        stats = await run_fake_client(url, spec, cam_url=cam_url,
+                                      cam_fps=15.0)
         print("[demo] fake client done: %s" % stats)
         await asyncio.sleep(0.5)
 

@@ -172,3 +172,45 @@ def test_report_json_serializable(episode):
     doc = json.loads(r.to_json())
     assert doc["passed"] is True
     assert "head" in doc["streams"]
+
+
+def _write_video_ts(path, t_ns):
+    from canonical_schema import VIDEO_TS_ARROW_SCHEMA
+    t = np.asarray(t_ns, dtype=np.int64)
+    table = pa.Table.from_arrays(
+        [pa.array(np.arange(len(t), dtype=np.int32)), pa.array(t)],
+        schema=VIDEO_TS_ARROW_SCHEMA)
+    pq.write_table(table, path)
+
+
+def test_video_ts_glob_multiple_streams(episode):
+    """다중 video 스트림 일반화: ego_main(헤드셋) + external(외부) 동시 검증."""
+    vdir = episode / "video"
+    _write_video_ts(vdir / "ego_main_ts.parquet", [100, 200, 300])
+    (vdir / "ego_main.mp4").write_bytes(b"fake")
+    (vdir / "ego_main.meta.json").write_text(
+        json.dumps({"clock": "xr", "source": "headset"}))
+    _write_video_ts(vdir / "external_ts.parquet", [10, 20])
+    (vdir / "external.mp4").write_bytes(b"fake")
+
+    r = Episode.load(episode).validate()
+    assert r.passed, r.all_errors()
+    assert "ego_main_ts" in r.streams and "external_ts" in r.streams
+    assert r.streams["ego_main_ts"].n_samples == 3
+    assert any("clock=xr" in n for n in r.streams["ego_main_ts"].notes)
+
+
+def test_video_ts_non_monotonic_fails(episode):
+    vdir = episode / "video"
+    _write_video_ts(vdir / "ego_main_ts.parquet", [300, 100, 200])
+    (vdir / "ego_main.mp4").write_bytes(b"fake")
+    r = Episode.load(episode).validate()
+    assert not r.passed
+    assert any("monotonic" in e for e in r.streams["ego_main_ts"].errors)
+
+
+def test_video_ts_orphan_warns(episode):
+    _write_video_ts(episode / "video/external_ts.parquet", [1, 2])
+    r = Episode.load(episode).validate()
+    assert r.passed          # 경고만
+    assert any("mp4 missing" in w for w in r.streams["external_ts"].warnings)

@@ -61,3 +61,31 @@ def test_replay_viz_importable_without_rerun():
     """rerun 미설치 환경에서도 모듈 임포트는 성공해야 함 (가드 임포트)."""
     import tools.replay_viz as rv
     assert callable(rv.log_episode)
+
+
+def test_qc_video_table_multiple_streams(episode, tmp_path):
+    """헤드셋 캠(ego_main) + 외부 캠(external) 두 스트림 정합 표."""
+    import json as _json
+
+    import cv2
+    import numpy as np
+
+    from host.cam_recorder import _write_video_ts
+
+    vdir = episode / "video"
+    for stem, n, clock in (("ego_main", 4, "xr"), ("external", 3, "host")):
+        w = cv2.VideoWriter(str(vdir / (stem + ".mp4")),
+                            cv2.VideoWriter_fourcc(*"mp4v"), 30, (64, 48))
+        for _ in range(n):
+            w.write(np.zeros((48, 64, 3), dtype=np.uint8))
+        w.release()
+        _write_video_ts(vdir / (stem + "_ts.parquet"),
+                        list(range(100, 100 + n)))
+        (vdir / (stem + ".meta.json")).write_text(
+            _json.dumps({"clock": clock, "source": stem}))
+
+    out = write_html_report(episode, out_html=tmp_path / "r.html")
+    body = out.read_text(encoding="utf-8")
+    assert "영상 정합" in body
+    assert "ego_main" in body and "external" in body
+    assert body.count("일치 ✓") == 2

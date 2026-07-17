@@ -98,21 +98,68 @@ def record_jsonl(path: str, spec: SyntheticSpec) -> int:
     return n
 
 
+def _make_synthetic_jpegs(n: int, width: int = 160, height: int = 120
+                          ) -> "list[bytes]":
+    """프레임 카운터 합성 JPEG (cv2 지연 임포트 — --cam 사용 시에만 필요)."""
+    import cv2
+    import numpy as np
+    out = []
+    for i in range(n):
+        img = np.full((height, width, 3), 40, dtype=np.uint8)
+        cv2.putText(img, str(i), (10, height // 2),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
+        ok, buf = cv2.imencode(".jpg", img)
+        assert ok
+        out.append(buf.tobytes())
+    return out
+
+
+async def _cam_stream_task(session, cam_url: str, fake_now_ns,
+                           cam_fps: float, stop_event: asyncio.Event,
+                           stats: dict) -> None:
+    """/cam 바이너리 채널로 합성 JPEG 송신 (헤드셋 캠 흉내)."""
+    from host.protocol import CAM_SOURCE_FAKE, pack_cam_frame
+    jpegs = _make_synthetic_jpegs(30)
+    async with session.ws_connect(cam_url, heartbeat=10.0) as ws:
+        await ws.send_str(json.dumps({
+            "type": "cam_config", "t_xr_ns": fake_now_ns(),
+            "width": 160, "height": 120, "fps": cam_fps,
+            "ts_source": "fake"}))
+        seq = 0
+        dt = 1.0 / cam_fps
+        while not stop_event.is_set():
+            await ws.send_bytes(pack_cam_frame(
+                seq, fake_now_ns(), jpegs[seq % len(jpegs)],
+                source=CAM_SOURCE_FAKE))
+            stats["cam_sent"] += 1
+            seq += 1
+            await asyncio.sleep(dt)
+
+
 async def run_fake_client(url: str, spec: SyntheticSpec,
                           speed: float = 1.0,
-                          stop_event: Optional[asyncio.Event] = None) -> dict:
-    """라이브 송신. 반환: {"sent": n, "pongs": n}.
+                          stop_event: Optional[asyncio.Event] = None,
+                          cam_url: Optional[str] = None,
+                          cam_fps: float = 15.0) -> dict:
+    """라이브 송신. 반환: {"sent": n, "pongs": n, "cam_sent": n}.
 
     speed>1 은 빨리감기 (테스트 단축용 — t_xr_ns 간격은 원래 타임라인 유지).
+    cam_url 지정 시 /cam 채널로 합성 JPEG 도 병행 송신 (가짜 XR 클럭 공유
+    — pose 와 cam 의 t_ns 가 같은 타임라인임을 e2e 로 검증 가능).
     """
     data = trajectory(spec)
     t_rel_s = (data["t_ns"] - data["t_ns"][0]) / 1e9
-    stats = {"sent": 0, "pongs": 0}
+    stats = {"sent": 0, "pongs": 0, "cam_sent": 0}
 
     def fake_now_ns() -> int:
         return time.monotonic_ns() + spec.clock_offset_ns
 
     async with aiohttp.ClientSession() as session:
+        cam_stop = asyncio.Event()
+        cam_task = None
+        if cam_url:
+            cam_task = asyncio.create_task(_cam_stream_task(
+                session, cam_url, fake_now_ns, cam_fps, cam_stop, stats))
         async with session.ws_connect(url, heartbeat=10.0) as ws:
             await ws.send_str(json.dumps(
                 {"type": "hello", "ua": "synthetic",
@@ -161,6 +208,12 @@ async def run_fake_client(url: str, spec: SyntheticSpec,
                         "name": name, "detail": detail}))
             finally:
                 listener.cancel()
+        if cam_task is not None:
+            cam_stop.set()
+            try:
+                await asyncio.wait_for(cam_task, timeout=2.0)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                cam_task.cancel()
     return stats
 
 
@@ -173,6 +226,9 @@ def main() -> None:
                     help="가짜 XR 클럭 오프셋 (동기 검증용)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--record", default=None, help="jsonl 덤프 경로 (송신 안 함)")
+    ap.add_argument("--cam", action="store_true",
+                    help="/cam 채널로 합성 JPEG 병행 송신 (헤드셋 캠 흉내)")
+    ap.add_argument("--cam-fps", type=float, default=15.0)
     args = ap.parse_args()
 
     spec = SyntheticSpec(duration_s=args.seconds, hz=args.hz, seed=args.seed,
@@ -181,8 +237,11 @@ def main() -> None:
         n = record_jsonl(args.record, spec)
         print("recorded %d messages → %s" % (n, args.record))
         return
-    stats = asyncio.run(run_fake_client(args.url, spec))
-    print("sent=%d pongs=%d" % (stats["sent"], stats["pongs"]))
+    cam_url = args.url.replace("/ws", "/cam") if args.cam else None
+    stats = asyncio.run(run_fake_client(args.url, spec, cam_url=cam_url,
+                                        cam_fps=args.cam_fps))
+    print("sent=%d pongs=%d cam_sent=%d"
+          % (stats["sent"], stats["pongs"], stats["cam_sent"]))
 
 
 if __name__ == "__main__":

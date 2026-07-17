@@ -34,6 +34,7 @@ import zmq
 
 from canonical_schema import Episode, EpisodeWriter
 from . import protocol
+from .cam_recorder import HeadsetCamSink
 from .config import CaptureConfig
 
 log = logging.getLogger("recorder")
@@ -55,12 +56,21 @@ def _capture_env_commit() -> str:
 class Recorder:
     def __init__(self, cfg: Optional[CaptureConfig] = None, cam=None):
         self.cfg = cfg or CaptureConfig()
-        self.cam = cam                       # CamRecorder (선택, host.cam_recorder)
+        self.cam = cam                       # 외부 카메라 CamRecorder (선택)
+        # 헤드셋 전면 카메라 싱크 (topic `cam` 소비). 외부 캠이 ego_main 을
+        # 점유하면(폴백 역할) 헤드셋 스트림은 ego_headset 으로 비켜간다.
+        sink_name = "ego_main"
+        if cam is not None and getattr(cam, "stream_name", "") == "ego_main":
+            sink_name = "ego_headset"
+            log.warning("외부 캠이 ego_main 점유 — 헤드셋 캠은 ego_headset 으로 기록")
+        self.headset_cam = HeadsetCamSink(stream_name=sink_name)
         self._writer: Optional[EpisodeWriter] = None
         self._device_info: dict = {}
         self._latest_sync: Optional[dict] = None
+        self._last_camera_probe: Optional[dict] = None
         self._ring: "deque[tuple[int, str]]" = deque(maxlen=8192)
         self._last_frame_host_ns: Optional[int] = None
+        self._last_cam_host_ns: Optional[int] = None
         self._stop_flag = threading.Event()
         self._frames_recorded = 0
 
@@ -86,14 +96,17 @@ class Recorder:
             while not self._stop_flag.is_set():
                 socks = dict(poller.poll(timeout=100))
                 if sub in socks:
-                    # 밀린 메시지 일괄 드레인
+                    # 밀린 메시지 일괄 드레인 (cam 은 3-part, 나머지 2-part)
                     while True:
                         try:
-                            topic, payload = sub.recv_multipart(zmq.NOBLOCK)
+                            parts = sub.recv_multipart(zmq.NOBLOCK)
                         except zmq.Again:
                             break
-                        self._on_message(topic.decode(),
-                                         json.loads(payload))
+                        topic = parts[0].decode()
+                        if topic == "cam":
+                            self._on_cam(json.loads(parts[1]), parts[2])
+                        else:
+                            self._on_message(topic, json.loads(parts[1]))
                 if rep in socks:
                     req = rep.recv_json()
                     rep.send_json(self._handle_ctrl(req))
@@ -127,6 +140,14 @@ class Recorder:
                 if self._writer is not None:
                     self._writer.add_clock_sync_estimate(est)
 
+    def _on_cam(self, meta: dict, jpeg: bytes) -> None:
+        t_host = meta.get("t_host_ns")
+        if isinstance(t_host, int):
+            self._last_cam_host_ns = t_host
+            self._ring.append((t_host, "cam"))
+        if self._writer is not None:
+            self.headset_cam.on_frame(meta, jpeg)
+
     def _record_frame(self, doc: dict) -> None:
         errs = protocol.validate_frame(doc)
         if errs:
@@ -154,6 +175,11 @@ class Recorder:
             self._device_info = {"model": "Galaxy XR",
                                  "ua": detail.get("ua", ""),
                                  "app_version": detail.get("app_version", "")}
+        elif name == "camera_probe":
+            # 프로브는 보통 start 이전 발생 → 캐시 후 _start 에서 재기록
+            self._last_camera_probe = doc
+        elif name == "cam_config":
+            self.headset_cam.on_config(doc)
         if self._writer is None:
             return
         t_xr = doc.get("t_xr_ns")
@@ -199,6 +225,17 @@ class Recorder:
         }
         if req.get("start_hint"):
             meta["start_hint"] = req["start_hint"]
+        if self._last_camera_probe:
+            # 프로브 요약을 metadata.device.camera 로 (ADR/QC 참조용)
+            detail = self._last_camera_probe.get("detail") or {}
+            gum = detail.get("gum") or {}
+            meta["device"] = dict(meta["device"])
+            meta["device"]["camera"] = {
+                "phase": detail.get("phase"),
+                "gum_ok": gum.get("ok"),
+                "label": gum.get("label"),
+                "ts_source": detail.get("ts_source"),
+            }
         self._writer = EpisodeWriter(
             self.cfg.data_dir, metadata=meta,
             flush_interval_s=self.cfg.flush_interval_s)
@@ -208,6 +245,17 @@ class Recorder:
         self._writer.append_event("episode_start", time.monotonic_ns(),
                                   clock="host", detail=req.get("task_label", ""),
                                   source="recorder")
+        if self._last_camera_probe:
+            # start 이전에 발생한 프로브 증거를 이 에피소드에 재기록 (T-A6 ADR)
+            p = self._last_camera_probe
+            self._writer.append_event(
+                "camera_probe",
+                int(p.get("t_xr_ns") or p.get("t_host_ns")
+                    or time.monotonic_ns()),
+                clock="xr" if p.get("t_xr_ns") else "host",
+                t_host_ns=p.get("t_host_ns"),
+                detail=p.get("detail", ""), source="xr_client")
+        self.headset_cam.start(self._writer.path)
         if self.cam is not None:
             self.cam.start(self._writer.path)
         log.info("episode started: %s", self._writer.episode_id)
@@ -220,6 +268,7 @@ class Recorder:
         cam_report = None
         if self.cam is not None:
             cam_report = self.cam.stop()
+        headset_report = self.headset_cam.stop()
         self._writer.append_event("episode_stop", time.monotonic_ns(),
                                   clock="host", detail=status,
                                   source="recorder")
@@ -231,18 +280,20 @@ class Recorder:
             s.name: {"n": s.n_samples, "hz": round(s.mean_hz, 1),
                      "drop": round(s.drop_rate, 4)}
             for s in report.streams.values()}
-        log.info("episode finalized: %s passed=%s frames=%d",
-                 path.name, report.passed, self._frames_recorded)
+        log.info("episode finalized: %s passed=%s frames=%d cam_frames=%d",
+                 path.name, report.passed, self._frames_recorded,
+                 headset_report.get("frames", 0))
         return {"ok": True, "path": str(path), "passed": report.passed,
                 "errors": report.all_errors(), "warnings": report.warnings,
                 "streams": summary, "frames": self._frames_recorded,
-                "cam": cam_report}
+                "cam": cam_report, "headset_cam": headset_report}
 
     def _abort(self) -> dict:
         if self._writer is None:
             return {"ok": False, "error": "not recording"}
         if self.cam is not None:
             self.cam.stop()
+        self.headset_cam.stop()
         path = self._writer.abort()
         self._writer = None
         log.info("episode aborted → %s", path)
@@ -262,8 +313,12 @@ class Recorder:
         win_ns = int(self.cfg.stats_window_s * 1e9)
         n_win = sum(1 for (t, k) in self._ring
                     if k == "frame" and now - t <= win_ns)
+        n_cam = sum(1 for (t, k) in self._ring
+                    if k == "cam" and now - t <= win_ns)
         fresh_ms = (None if self._last_frame_host_ns is None
                     else (now - self._last_frame_host_ns) / 1e6)
+        cam_fresh_ms = (None if self._last_cam_host_ns is None
+                        else (now - self._last_cam_host_ns) / 1e6)
         return {
             "ok": True,
             "recording": self._writer is not None,
@@ -271,8 +326,12 @@ class Recorder:
                            if self._writer else None),
             "frames_recorded": self._frames_recorded,
             "rx_hz": round(n_win / self.cfg.stats_window_s, 1),
+            "cam_rx_hz": round(n_cam / self.cfg.stats_window_s, 1),
             "last_frame_age_ms": (round(fresh_ms, 1)
                                   if fresh_ms is not None else None),
+            "last_cam_age_ms": (round(cam_fresh_ms, 1)
+                                if cam_fresh_ms is not None else None),
+            "camera_probe": (self._last_camera_probe or {}).get("detail"),
             "clock_sync": self._latest_sync,
             "device": self._device_info,
         }
@@ -287,6 +346,8 @@ def main() -> None:
     ap.add_argument("--ctrl", default=None, help="제어 REP endpoint")
     ap.add_argument("--cam", default=None,
                     help="uvc:<idx>|realsense[:serial]|file:<path> — 외부 카메라(R1-③)")
+    ap.add_argument("--cam-name", default="external",
+                    help="외부 카메라 스트림명 (헤드셋 캠 불가 시 ego_main)")
     args = ap.parse_args()
 
     cfg = CaptureConfig().with_overrides(
@@ -294,7 +355,7 @@ def main() -> None:
     cam = None
     if args.cam:
         from .cam_recorder import make_cam_recorder
-        cam = make_cam_recorder(args.cam)
+        cam = make_cam_recorder(args.cam, stream_name=args.cam_name)
     Recorder(cfg, cam=cam).run()
 
 

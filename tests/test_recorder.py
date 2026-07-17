@@ -108,6 +108,83 @@ def test_mark_event_recorded(recorder_rig):
     assert marks[0]["source"] == "operator"
 
 
+def _publish_cam_frames(pub, n, t0_ns=10 ** 9, size=(160, 120)):
+    import cv2
+    import numpy as np
+    for i in range(n):
+        img = np.full((size[1], size[0], 3), 40, dtype=np.uint8)
+        cv2.putText(img, str(i), (10, size[1] // 2),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
+        ok, buf = cv2.imencode(".jpg", img)
+        assert ok
+        meta = {"seq": i, "t_xr_ns": t0_ns + i * 33_000_000,
+                "t_host_ns": time.monotonic_ns(), "source": 255,
+                "n_bytes": len(buf)}
+        pub.send_multipart([b"cam", json.dumps(meta).encode(),
+                            buf.tobytes()])
+
+
+def test_cam_recorded_only_when_armed(recorder_rig):
+    cfg, pub = recorder_rig
+    # 미시작 상태의 cam 프레임은 무시 (에러 없이)
+    _publish_cam_frames(pub, 3)
+    time.sleep(0.3)
+
+    r = request({"cmd": "start", "task_label": "freeform"}, cfg)
+    assert r["ok"], r
+    _publish_stream(pub, SyntheticSpec(duration_s=0.5, hz=30, seed=1))
+    _publish_cam_frames(pub, 8)
+    time.sleep(0.8)
+
+    out = request({"cmd": "stop"}, cfg, timeout_s=30.0)
+    assert out["ok"], out
+    hs = out["headset_cam"]
+    assert hs["active"] is True
+    assert hs["frames"] == 8 == hs["ts_rows"], "미시작 프레임 3개는 제외"
+
+    ep = Episode.load(out["path"])
+    assert (ep.path / "video/ego_main.mp4").exists()
+    ts = ep.stream("ego_main_ts")
+    assert len(ts) == 8
+    assert int(ts["t_ns"].iloc[0]) == 10 ** 9      # XR 클럭 보존
+    meta = json.loads((ep.path / "video/ego_main.meta.json").read_text())
+    assert meta["clock"] == "xr"
+
+
+def test_camera_probe_cached_and_written_at_start(recorder_rig):
+    cfg, pub = recorder_rig
+    probe = {"type": "event", "name": "camera_probe",
+             "t_xr_ns": 5_000_000, "t_host_ns": time.monotonic_ns(),
+             "detail": {"phase": "permission", "ts_source": "capture",
+                        "gum": {"ok": True, "label": "passthrough-0"}}}
+    pub.send_multipart([b"event", json.dumps(probe).encode()])
+    time.sleep(0.3)
+
+    r = request({"cmd": "start", "task_label": "freeform"}, cfg)
+    assert r["ok"]
+    _publish_stream(pub, SyntheticSpec(duration_s=0.5, hz=30, seed=2))
+    time.sleep(0.4)
+    out = request({"cmd": "stop"}, cfg, timeout_s=30.0)
+
+    ep = Episode.load(out["path"])
+    probes = [e for e in ep.events if e["name"] == "camera_probe"]
+    assert len(probes) == 1, "start 이전 프로브가 재기록되어야 함"
+    assert probes[0]["detail"]["gum"]["ok"] is True
+    assert ep.metadata["device"]["camera"]["gum_ok"] is True
+    assert ep.metadata["device"]["camera"]["label"] == "passthrough-0"
+
+
+def test_ego_main_collision_policy(ephemeral_cfg, tmp_path):
+    """외부 캠이 ego_main 점유 시 헤드셋 싱크는 ego_headset 으로."""
+    from host.cam_recorder import CamRecorder, UVCSource
+    ext = CamRecorder(UVCSource("/nonexistent.mp4"), stream_name="ego_main")
+    rec = Recorder(ephemeral_cfg, cam=ext)
+    assert rec.headset_cam.stream_name == "ego_headset"
+    # 기본(외부 캠 external)은 ego_main 유지
+    rec2 = Recorder(ephemeral_cfg)
+    assert rec2.headset_cam.stream_name == "ego_main"
+
+
 def test_leftover_partial_recovered_on_startup(ephemeral_cfg):
     # 크래시 잔존물 생성
     w = EpisodeWriter(ephemeral_cfg.data_dir, metadata={})

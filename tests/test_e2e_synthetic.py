@@ -22,7 +22,8 @@ from tools.fake_xr_client import run_fake_client
 OFFSET_MS = 137.0
 
 
-def _run_chain(cfg, duration_s: float, hz: float) -> dict:
+def _run_chain(cfg, duration_s: float, hz: float,
+               with_cam: bool = False) -> dict:
     recorder = Recorder(cfg)
     th = threading.Thread(target=recorder.run, daemon=True)
     th.start()
@@ -36,6 +37,8 @@ def _run_chain(cfg, duration_s: float, hz: float) -> dict:
         await asyncio.sleep(0.3)
         try:
             url = "ws://127.0.0.1:%d/ws" % bridge.ws_port
+            cam_url = ("ws://127.0.0.1:%d/cam" % bridge.ws_port
+                       if with_cam else None)
             r = request({"cmd": "start", "task_label": "pick_and_place",
                          "operator_id": "e2e", "start_hint": "정면 0도"}, cfg)
             assert r["ok"], r
@@ -44,10 +47,12 @@ def _run_chain(cfg, duration_s: float, hz: float) -> dict:
                 clock_offset_ns=int(OFFSET_MS * 1e6),
                 hand_loss_windows={"left": [(duration_s * 0.4,
                                              duration_s * 0.55)]})
-            stats = await run_fake_client(url, spec)
+            stats = await run_fake_client(url, spec, cam_url=cam_url,
+                                          cam_fps=15.0)
             await asyncio.sleep(0.6)   # 잔여 PUB 드레인 + 동기 완료
             out = request({"cmd": "stop"}, cfg, timeout_s=30.0)
             out["_sent"] = stats["sent"]
+            out["_cam_sent"] = stats["cam_sent"]
             return out
         finally:
             await bridge.stop()
@@ -85,6 +90,41 @@ def _assert_chain_result(out, duration_s, hz):
 def test_e2e_synthetic_short(ephemeral_cfg):
     out = _run_chain(ephemeral_cfg, duration_s=6.0, hz=45)
     _assert_chain_result(out, 6.0, 45)
+
+
+def test_e2e_with_headset_cam(ephemeral_cfg):
+    """헤드셋 캠 병행: video/ego_main.* 생성 + XR 클럭 직접 정렬 검증."""
+    import json
+
+    out = _run_chain(ephemeral_cfg, duration_s=4.0, hz=45, with_cam=True)
+    _assert_chain_result(out, 4.0, 45)
+
+    hs = out["headset_cam"]
+    assert hs["active"] is True
+    assert hs["frames"] > 0
+    # 인플라이트 잔여(정지 직전 송신분)는 허용 — 대부분 수신되어야 함
+    assert hs["frames"] >= out["_cam_sent"] - 3
+    assert hs["frames"] == hs["ts_rows"]
+
+    ep = Episode.load(out["path"])
+    assert (ep.path / "video/ego_main.mp4").exists()
+    meta = json.loads((ep.path / "video/ego_main.meta.json").read_text())
+    assert meta["clock"] == "xr"
+    assert meta["ts_source"] == "fake"
+
+    # 핵심 속성: cam 과 pose 가 같은 가짜 XR 클럭 → t_ns 범위가 겹침
+    #  (외부 카메라라면 host 클럭이라 완전히 다른 범위가 됨)
+    pose_t = ep.stream("head")["t_ns"]
+    cam_t = ep.stream("ego_main_ts")["t_ns"]
+    pose_lo, pose_hi = int(pose_t.min()), int(pose_t.max())
+    margin = int(0.5e9)
+    assert pose_lo - margin <= int(cam_t.min())
+    assert int(cam_t.max()) <= pose_hi + margin
+
+    # validator 가 video 스트림을 인식
+    report = ep.validate()
+    assert "ego_main_ts" in report.streams
+    assert report.streams["ego_main_ts"].n_samples == hs["frames"]
 
 
 @pytest.mark.slow

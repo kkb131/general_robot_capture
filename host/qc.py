@@ -63,33 +63,46 @@ def _svg_timeline(t0: int, t1: int, segments, width=420, height=18) -> str:
             % (width, height, "".join(rects)))
 
 
-def _video_consistency(ep: Episode) -> Optional[dict]:
-    mp4 = ep.path / "video/ego_main.mp4"
-    if not mp4.exists():
-        return None
-    out = {"mp4": str(mp4)}
-    try:
-        ts = ep.stream("ego_main_ts")
-        out["ts_rows"] = int(len(ts))
-    except (FileNotFoundError, KeyError):
-        out["ts_rows"] = None
-    try:
-        import cv2
-        cap = cv2.VideoCapture(str(mp4))
-        out["mp4_frames"] = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        cap.release()
-        out["match"] = (out["ts_rows"] is not None
-                        and out["mp4_frames"] == out["ts_rows"])
-    except ImportError:
-        out["mp4_frames"] = None
-        out["match"] = None
+def _video_consistency(ep: Episode) -> "list[dict]":
+    """video/*.mp4 전체: mp4 프레임 수 vs ts parquet 행 수 + sidecar meta."""
+    import pandas as pd
+    out = []
+    video_dir = ep.path / "video"
+    if not video_dir.is_dir():
+        return out
+    for mp4 in sorted(video_dir.glob("*.mp4")):
+        stem = mp4.stem
+        entry = {"stream": stem, "mp4": str(mp4)}
+        ts_path = video_dir / (stem + "_ts.parquet")
+        entry["ts_rows"] = (int(len(pd.read_parquet(ts_path)))
+                            if ts_path.exists() else None)
+        meta_path = video_dir / (stem + ".meta.json")
+        if meta_path.exists():
+            try:
+                m = json.loads(meta_path.read_text(encoding="utf-8"))
+                entry["source"] = m.get("source")
+                entry["clock"] = m.get("clock")
+                entry["ts_source"] = m.get("ts_source")
+            except (json.JSONDecodeError, OSError):
+                pass
+        try:
+            import cv2
+            cap = cv2.VideoCapture(str(mp4))
+            entry["mp4_frames"] = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            cap.release()
+            entry["match"] = (entry["ts_rows"] is not None
+                              and entry["mp4_frames"] == entry["ts_rows"])
+        except ImportError:
+            entry["mp4_frames"] = None
+            entry["match"] = None
+        out.append(entry)
     return out
 
 
 # ── HTML 생성 ───────────────────────────────────────────────────────────
 
 def _render_html(ep: Episode, report: QCReport,
-                 video: Optional[dict]) -> str:
+                 video: "list[dict]") -> str:
     e = html.escape
     ok = report.passed
     rows = []
@@ -128,13 +141,21 @@ def _render_html(ep: Episode, report: QCReport,
         for ev in ep.events)
 
     video_html = ""
-    if video is not None:
-        badge = ("—" if video["match"] is None
-                 else ("일치 ✓" if video["match"] else "불일치 ✗"))
-        video_html = ("<h2>영상 정합 (T-A6)</h2><p>mp4 프레임=%s, "
-                      "ts 행=%s → <b>%s</b></p>"
-                      % (video.get("mp4_frames"), video.get("ts_rows"),
-                         badge))
+    if video:
+        vrows = []
+        for v in video:
+            badge = ("—" if v.get("match") is None
+                     else ("일치 ✓" if v["match"] else "불일치 ✗"))
+            vrows.append(
+                "<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td>"
+                "<td>%s</td><td><b>%s</b></td></tr>"
+                % (e(v["stream"]), e(str(v.get("source", "—"))),
+                   e(str(v.get("clock", "—"))), v.get("mp4_frames"),
+                   v.get("ts_rows"), badge))
+        video_html = ("<h2>영상 정합 (T-A6)</h2>"
+                      "<table><tr><th>stream</th><th>source</th><th>clock</th>"
+                      "<th>mp4 프레임</th><th>ts 행</th><th>판정</th></tr>%s"
+                      "</table>" % "".join(vrows))
 
     files = "".join("<li><code>%s</code> (%.1f KB)</li>"
                     % (e(str(p.relative_to(ep.path))),
