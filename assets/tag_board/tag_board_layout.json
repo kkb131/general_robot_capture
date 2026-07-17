@@ -1,0 +1,39 @@
+{
+  "family": "tag36h11",
+  "tag_size_m": 0.06,
+  "board_size_m": [
+    0.42,
+    0.297
+  ],
+  "frame": "T: origin=tag0 center, XY=board plane, X→tag1, Y→tag2 (마스터 §3)",
+  "tags": {
+    "0": {
+      "center_xy_m": [
+        0.0,
+        0.0
+      ]
+    },
+    "1": {
+      "center_xy_m": [
+        0.3,
+        0.0
+      ]
+    },
+    "2": {
+      "center_xy_m": [
+        0.0,
+        0.177
+      ]
+    },
+    "3": {
+      "center_xy_m": [
+        0.3,
+        0.177
+      ]
+    }
+  },
+  "origin_offset_in_board_m": [
+    0.06,
+    0.06
+  ]
+}
