@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "general-robot-capture"
+version = "0.1.0"
+description = "Stage 0 ENV-A — Galaxy XR capture system (bridge/recorder/session/QC)"
+requires-python = ">=3.10"
+dependencies = [
+    "canonical-schema",
+    "numpy>=1.24",
+    "pyzmq>=25",
+    "aiohttp>=3.9",
+    "pyyaml>=6",
+]
+
+[project.optional-dependencies]
+cam = ["opencv-python-headless>=4.8"]
+apriltag = ["pupil-apriltags>=1.0.4"]
+viz = ["rerun-sdk>=0.15"]
+realsense = ["pyrealsense2"]
+dev = ["pytest>=7", "opencv-python-headless>=4.8"]
+
+[tool.setuptools.packages.find]
+include = ["host*", "tools*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "libs/canonical_schema/tests"]
+markers = [
+    "slow: long-running tests (official 60s spec-criterion variants)",
+]

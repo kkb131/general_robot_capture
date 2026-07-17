@@ -1,0 +1,174 @@
+import json
+
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+from canonical_schema import Episode, QCConfig
+from canonical_schema.synthetic import SyntheticSpec, write_synthetic_episode
+
+
+@pytest.fixture()
+def episode(tmp_path):
+    path = write_synthetic_episode(
+        tmp_path, SyntheticSpec(duration_s=3.0, hz=30, jitter_ns=0))
+    return path
+
+
+def _rewrite(path, df):
+    """pandas → parquet 재기록 (기존 dtype 유지)."""
+    table = pa.Table.from_pandas(df, preserve_index=False)
+    pq.write_table(table, path)
+
+
+def test_pristine_passes(episode):
+    r = Episode.load(episode).validate()
+    assert r.passed, r.all_errors()
+    assert not r.all_errors()
+    assert r.streams["head"].mean_hz == pytest.approx(30.0, rel=0.02)
+    assert r.streams["head"].drop_rate < 0.01
+
+
+def test_nan_confidence_allowed_with_note(episode):
+    r = Episode.load(episode).validate()
+    assert r.passed
+    assert any("NaN" in n for n in r.streams["head"].notes)
+
+
+def test_missing_required_file_fails(episode):
+    (episode / "poses/wrist_left.parquet").unlink()
+    r = Episode.load(episode).validate()
+    assert not r.passed
+    assert any("wrist_left" in e for e in r.errors)
+
+
+def test_missing_confidence_column_fails(episode):
+    p = episode / "poses/head.parquet"
+    df = pd.read_parquet(p).drop(columns=["confidence"])
+    _rewrite(p, df)
+    r = Episode.load(episode).validate()
+    assert not r.passed
+    assert any("confidence" in e for e in r.streams["head"].errors)
+
+
+def test_wrong_dtype_fails(episode):
+    p = episode / "poses/head.parquet"
+    df = pd.read_parquet(p)
+    df["t_ns"] = df["t_ns"].astype("float64")
+    _rewrite(p, df)
+    r = Episode.load(episode).validate()
+    assert not r.passed
+    assert any("t_ns" in e and "dtype" in e for e in r.streams["head"].errors)
+
+
+def test_non_monotonic_fails(episode):
+    p = episode / "poses/head.parquet"
+    df = pd.read_parquet(p)
+    t = df["t_ns"].to_numpy().copy()
+    t[5], t[6] = t[6], t[5] + 10**9   # 역행 생성
+    df["t_ns"] = t
+    _rewrite(p, df)
+    r = Episode.load(episode).validate()
+    assert not r.passed
+    assert any("monotonic" in e for e in r.streams["head"].errors)
+
+
+def test_unnormalized_quat_fails(episode):
+    p = episode / "poses/head.parquet"
+    df = pd.read_parquet(p)
+    df.loc[3:5, "qw"] = df.loc[3:5, "qw"] * 2.0
+    _rewrite(p, df)
+    r = Episode.load(episode).validate()
+    assert not r.passed
+    assert any("quaternion" in e for e in r.streams["head"].errors)
+
+
+def test_empty_required_stream_fails(episode):
+    p = episode / "poses/head.parquet"
+    df = pd.read_parquet(p).iloc[0:0]
+    _rewrite(p, df)
+    r = Episode.load(episode).validate()
+    assert not r.passed
+    assert any("empty" in e for e in r.streams["head"].errors)
+
+
+def test_joint_id_out_of_range_fails(episode):
+    p = episode / "poses/hand_left.parquet"
+    df = pd.read_parquet(p)
+    df.loc[df.index[:5], "joint_id"] = np.int8(30)
+    _rewrite(p, df)
+    r = Episode.load(episode).validate()
+    assert not r.passed
+    assert any("joint_id" in e for e in r.streams["hand_left"].errors)
+
+
+def test_metadata_missing_field_fails(episode):
+    mp = episode / "metadata.json"
+    meta = json.loads(mp.read_text())
+    del meta["operator_id"]
+    mp.write_text(json.dumps(meta))
+    r = Episode.load(episode).validate()
+    assert not r.passed
+    assert any("operator_id" in e for e in r.errors)
+
+
+def test_tracking_reset_disqualifies(tmp_path):
+    path = write_synthetic_episode(
+        tmp_path, SyntheticSpec(duration_s=3.0, hz=30, jitter_ns=0,
+                                tracking_reset_at_s=1.5))
+    ep = Episode.load(path)
+    r = ep.validate()
+    assert not r.passed
+    assert any("tracking_reset" in e for e in r.errors)
+    # config 완화 시 통과
+    r2 = ep.validate(QCConfig(allow_tracking_reset=True))
+    assert r2.passed, r2.all_errors()
+
+
+def test_missing_clock_sync_adopted_fails(episode):
+    cp = episode / "clock_sync.json"
+    cs = json.loads(cp.read_text())
+    cs["adopted"] = None
+    cp.write_text(json.dumps(cs))
+    r = Episode.load(episode).validate()
+    assert not r.passed
+    assert any("clock_sync" in e for e in r.errors)
+    r2 = Episode.load(episode).validate(QCConfig(require_clock_sync=False))
+    assert r2.passed, r2.all_errors()
+
+
+def test_dropout_detected(tmp_path):
+    path = write_synthetic_episode(
+        tmp_path, SyntheticSpec(duration_s=4.0, hz=30, jitter_ns=0,
+                                dropout_windows=((1.0, 1.6),)))
+    r = Episode.load(path).validate()
+    head = r.streams["head"]
+    # 4초 중 0.6초 누락 → drop_rate ≈ 0.15, gap 구간 검출
+    assert head.drop_rate == pytest.approx(0.15, abs=0.03)
+    assert head.max_gap_ms > 500
+    assert head.tracking_loss_segments, "gap 이 loss 구간으로 검출되어야 함"
+    assert any("drop_rate" in w for w in head.warnings)
+
+
+def test_hand_loss_reflected_in_wrist_validity(tmp_path):
+    path = write_synthetic_episode(
+        tmp_path, SyntheticSpec(duration_s=4.0, hz=30, jitter_ns=0,
+                                hand_loss_windows={"left": [(1.0, 2.0)]}))
+    r = Episode.load(path).validate()
+    wl = r.streams["wrist_left"]
+    assert wl.valid_ratio == pytest.approx(0.75, abs=0.05)
+    assert wl.tracking_loss_segments
+    # hand_left 행 수도 그만큼 감소
+    ep = Episode.load(path)
+    n_frames = len(ep.stream("head"))
+    assert len(ep.stream("hand_left")) == pytest.approx(
+        n_frames * 0.75 * 25, rel=0.05)
+
+
+def test_report_json_serializable(episode):
+    r = Episode.load(episode).validate()
+    doc = json.loads(r.to_json())
+    assert doc["passed"] is True
+    assert "head" in doc["streams"]

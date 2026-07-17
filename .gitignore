@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+certs/
+data/
+*.partial/
+_quarantine/
+.venv/
+.DS_Store
