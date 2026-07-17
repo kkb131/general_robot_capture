@@ -1,17 +1,24 @@
-"""serve_client — xr_client 정적 HTTPS 서빙 (스펙 T-A1).
+"""serve_client — xr_client 정적 서빙 (스펙 T-A1, 기본 **plain HTTP**).
 
-- 8443 포트, 자체서명 인증서 자동 생성 (openssl, certs/ 재사용)
-- COOP/COEP 헤더 → crossOriginIsolated: performance.now() 해상도가
-  100µs → 5µs 로 향상 (클럭 동기 A4 의 잔차 축소)
+⚠ HTTPS 아님 — Gate 1 실증 이슈 (xr_teleop/docs/xr_teleoperate_setup_issues.md
+§1.10–1.11): **Galaxy XR Chrome 은 self-signed cert 를 SAN+EKU 를 추가해도
+거부** (경고 화면 없이 ERR_EMPTY_RESPONSE, PC Chrome 은 정상이라 헤드셋
+전용 함정). 최종 해결은 plain HTTP — `http://localhost` 는 W3C secure
+context 예외라 WebXR·getUserMedia 모두 정상 노출된다 (adb reverse 로
+헤드셋에서도 origin 이 localhost). 스펙 01 의 "HTTPS 서빙" 문구 대비 편차는
+docs/STATUS.md 에 기록. `--ssl` 은 PC 브라우저 테스트용 opt-in 으로 잔존.
+
+- COOP/COEP 헤더 유지 → localhost secure context 에서 crossOriginIsolated
+  가능 시 performance.now() 해상도 100µs → 5µs (클라이언트 프로브가 리포트)
 - --adb: adb reverse tcp:8443/8765 자동 설정
 
 헤드셋 절차 (README 런북 참조):
   1. USB 연결 + adb 디버깅 승인
   2. 본 스크립트 --adb 로 실행
-  3. 헤드셋 Chrome 에서 https://localhost:8443/ 접속 → 인증서 경고 수락
+  3. 헤드셋 Chrome 에서 http://localhost:8443/ 접속
   4. Enter AR → HUD 에 ws 연결/송신 Hz 표시 확인
 
-실행: python3 -m tools.serve_client [--port 8443] [--adb] [--certs certs/]
+실행: python3 -m tools.serve_client [--port 8443] [--adb] [--ssl] [--certs certs/]
 """
 
 from __future__ import annotations
@@ -30,7 +37,7 @@ DEFAULT_CERT_DIR = REPO_ROOT / "certs"
 
 
 def ensure_self_signed_cert(cert_dir: Path) -> "tuple[Path, Path]":
-    """certs/cert.pem + key.pem 이 없으면 openssl 로 생성."""
+    """certs/cert.pem + key.pem 이 없으면 openssl 로 생성 (--ssl 모드 전용)."""
     cert_dir.mkdir(parents=True, exist_ok=True)
     cert, key = cert_dir / "cert.pem", cert_dir / "key.pem"
     if cert.exists() and key.exists():
@@ -46,7 +53,7 @@ def ensure_self_signed_cert(cert_dir: Path) -> "tuple[Path, Path]":
 
 class _Handler(http.server.SimpleHTTPRequestHandler):
     def end_headers(self):
-        # crossOriginIsolated 확보 (performance.now() 5µs 해상도)
+        # crossOriginIsolated 확보 시도 (performance.now() 5µs 해상도)
         self.send_header("Cross-Origin-Opener-Policy", "same-origin")
         self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
         self.send_header("Cache-Control", "no-store")
@@ -57,15 +64,22 @@ class _Handler(http.server.SimpleHTTPRequestHandler):
                          % (self.address_string(), fmt % args))
 
 
-def serve(port: int, cert_dir: Path, client_dir: Path = CLIENT_DIR) -> None:
-    cert, key = ensure_self_signed_cert(cert_dir)
+def serve(port: int, cert_dir: Path = DEFAULT_CERT_DIR,
+          client_dir: Path = CLIENT_DIR, use_ssl: bool = False) -> None:
     handler = functools.partial(_Handler, directory=str(client_dir))
     httpd = http.server.ThreadingHTTPServer(("0.0.0.0", port), handler)
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.load_cert_chain(cert, key)
-    httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
-    print("[serve] https://localhost:%d/  (dir=%s)" % (port, client_dir))
-    print("[serve] 헤드셋: adb reverse 후 https://localhost:%d/ 접속" % port)
+    scheme = "http"
+    if use_ssl:
+        cert, key = ensure_self_signed_cert(cert_dir)
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cert, key)
+        httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+        scheme = "https"
+        print("[serve] ⚠ --ssl 모드: Galaxy XR Chrome 은 self-signed 를 "
+              "거부함 (xr_teleop §1.10) — PC 테스트 전용")
+    print("[serve] %s://localhost:%d/  (dir=%s)" % (scheme, port, client_dir))
+    print("[serve] 헤드셋: adb reverse 후 %s://localhost:%d/ 접속"
+          % (scheme, port))
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
@@ -73,8 +87,10 @@ def serve(port: int, cert_dir: Path, client_dir: Path = CLIENT_DIR) -> None:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="xr_client HTTPS 서빙 (T-A1)")
+    ap = argparse.ArgumentParser(description="xr_client 정적 서빙 (T-A1)")
     ap.add_argument("--port", type=int, default=8443)
+    ap.add_argument("--ssl", action="store_true",
+                    help="HTTPS(self-signed) — PC 브라우저 전용, Galaxy XR 거부")
     ap.add_argument("--certs", default=str(DEFAULT_CERT_DIR))
     ap.add_argument("--adb", action="store_true",
                     help="adb reverse tcp:8443/8765 자동 설정")
@@ -94,7 +110,7 @@ def main() -> None:
                 print("[serve] adb reverse tcp:%s → %s"
                       % (port, "OK" if res["ok"] else res["output"]))
 
-    serve(args.port, Path(args.certs))
+    serve(args.port, Path(args.certs), use_ssl=args.ssl)
 
 
 if __name__ == "__main__":

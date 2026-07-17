@@ -31,9 +31,10 @@ import zmq
 import zmq.asyncio
 from aiohttp import WSMsgType, web
 
+from . import protocol
 from .clock_sync import run_sync
 from .config import CaptureConfig
-from .protocol import EVENT, FRAME, HELLO, SYNC_PONG
+from .protocol import CAM_CONFIG, CAM_STATS, EVENT, FRAME, HELLO, SYNC_PONG
 
 log = logging.getLogger("bridge")
 
@@ -48,10 +49,14 @@ class Bridge:
         self._pub = None
         self._runner: Optional[web.AppRunner] = None
         self._client_ws = None
+        self._cam_ws = None                     # /cam 바이너리 클라이언트
         self._pending_pongs: "dict[str, asyncio.Future]" = {}
         self._sync_task: Optional[asyncio.Task] = None
         self._last_sync_est: Optional[dict] = None
-        self._counts = {"frame": 0, "event": 0, "sync_pong": 0}
+        self._last_cam_config: Optional[dict] = None
+        self._last_camera_probe: Optional[dict] = None
+        self._counts = {"frame": 0, "event": 0, "sync_pong": 0,
+                        "cam": 0, "cam_bytes": 0}
         self._stats_task: Optional[asyncio.Task] = None
 
     # ── lifecycle ───────────────────────────────────────────────────────
@@ -62,6 +67,7 @@ class Bridge:
 
         app = web.Application()
         app.router.add_get("/ws", self._ws_handler)
+        app.router.add_get("/cam", self._cam_ws_handler)
         app.router.add_get("/healthz", self._healthz)
         self._runner = web.AppRunner(app)
         await self._runner.setup()
@@ -87,6 +93,8 @@ class Bridge:
                 t.cancel()
         if self._client_ws is not None:
             await self._client_ws.close()
+        if self._cam_ws is not None:
+            await self._cam_ws.close()
         if self._runner:
             await self._runner.cleanup()
         if self._pub is not None:
@@ -98,7 +106,10 @@ class Bridge:
     async def _healthz(self, request) -> web.Response:
         return web.json_response({
             "client_connected": self._client_ws is not None,
+            "cam_connected": self._cam_ws is not None,
             "last_sync": self._last_sync_est,
+            "last_cam_config": self._last_cam_config,
+            "last_camera_probe": self._last_camera_probe,
             "counts": dict(self._counts),
         })
 
@@ -131,6 +142,57 @@ class Bridge:
             log.info("client disconnected")
         return ws
 
+    async def _cam_ws_handler(self, request) -> web.WebSocketResponse:
+        """헤드셋 전면 카메라 바이너리 채널 (protocol.md §5).
+
+        BINARY: 12B 헤더(ver/source/seq/t_xr_ns) + JPEG → 수신 즉시 t_host_ns
+        → ZMQ 3-part [b"cam", meta_json, jpeg].
+        TEXT: cam_config/cam_stats → event 토픽으로 재발행 (events.jsonl 행).
+        """
+        if self._cam_ws is not None:
+            log.warning("second cam client from %s refused", request.remote)
+            return web.Response(status=409, text="cam already connected")
+
+        ws = web.WebSocketResponse(heartbeat=10.0, max_msg_size=8 * 2 ** 20)
+        await ws.prepare(request)
+        self._cam_ws = ws
+        log.info("cam client connected: %s", request.remote)
+        try:
+            async for msg in ws:
+                t_host_ns = time.monotonic_ns()
+                if msg.type == WSMsgType.BINARY:
+                    try:
+                        frame = protocol.parse_cam_frame(msg.data)
+                    except ValueError as e:
+                        log.warning("bad cam frame dropped: %s", e)
+                        continue
+                    self._counts["cam"] += 1
+                    self._counts["cam_bytes"] += len(msg.data)
+                    meta = {"seq": frame["seq"], "t_xr_ns": frame["t_xr_ns"],
+                            "t_host_ns": t_host_ns, "source": frame["source"],
+                            "n_bytes": len(frame["jpeg"])}
+                    await self._pub.send_multipart(
+                        [b"cam", json.dumps(meta).encode(), frame["jpeg"]])
+                elif msg.type == WSMsgType.TEXT:
+                    try:
+                        doc = json.loads(msg.data)
+                    except json.JSONDecodeError:
+                        continue
+                    mtype = doc.get("type")
+                    if mtype in (CAM_CONFIG, CAM_STATS):
+                        if mtype == CAM_CONFIG:
+                            self._last_cam_config = doc
+                        ev = {"type": "event", "name": mtype,
+                              "t_xr_ns": doc.get("t_xr_ns"),
+                              "t_host_ns": t_host_ns,
+                              "detail": {k: v for k, v in doc.items()
+                                         if k != "type"}}
+                        await self._publish("event", ev)
+        finally:
+            self._cam_ws = None
+            log.info("cam client disconnected")
+        return ws
+
     async def _route(self, doc: dict, t_host_ns: int) -> None:
         mtype = doc.get("type")
         if mtype == SYNC_PONG:
@@ -147,6 +209,8 @@ class Bridge:
         if mtype == EVENT:
             self._counts["event"] += 1
             doc["t_host_ns"] = t_host_ns
+            if doc.get("name") == "camera_probe":
+                self._last_camera_probe = doc      # /healthz 진단용
             await self._publish("event", doc)
             return
         if mtype == HELLO:
@@ -210,8 +274,9 @@ class Bridge:
                 d = {k: cur[k] - prev[k] for k in cur}
                 prev = cur
                 if any(d.values()):
-                    log.info("rx/s: frame=%d event=%d pong=%d",
-                             d["frame"], d["event"], d["sync_pong"])
+                    log.info("rx/s: frame=%d event=%d pong=%d cam=%d (%.2fMB/s)",
+                             d["frame"], d["event"], d["sync_pong"],
+                             d["cam"], d["cam_bytes"] / 1e6)
         except asyncio.CancelledError:
             pass
 

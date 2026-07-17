@@ -15,8 +15,8 @@
 ## 포트/엔드포인트
 | 용도 | 값 |
 |---|---|
-| WS bridge (헤드셋→호스트) | 8765 (`adb reverse tcp:8765 tcp:8765`) |
-| HTTPS 정적 서빙 (xr_client) | 8443 (`adb reverse tcp:8443 tcp:8443`) |
+| WS bridge (헤드셋→호스트) | 8765 (`adb reverse tcp:8765 tcp:8765`) — pose `/ws` + 캠 `/cam` |
+| HTTP 정적 서빙 (xr_client) | 8443 (`adb reverse tcp:8443 tcp:8443`) — **plain HTTP** (Galaxy XR 은 self-signed HTTPS 거부, xr_teleop §1.10-11; localhost 는 secure context 예외) |
 | ZMQ PUB (bridge→recorder) | tcp://127.0.0.1:5556 (topic: frame/event/sync) |
 | ZMQ REP (recorder 제어) | tcp://127.0.0.1:5557 |
 
@@ -34,7 +34,7 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 pytest -m slow  # 60초 공식 기준 변형 �
 python3 -m tools.demo_synthetic
 
 # 실기 운영 (터미널 4개 또는 README 런북 참조)
-python3 -m tools.serve_client --adb        # HTTPS 8443 + adb reverse
+python3 -m tools.serve_client --adb        # HTTP 8443 + adb reverse
 python3 -m host.bridge                     # WS 8765 → ZMQ PUB
 python3 -m host.recorder --out data/episodes [--cam uvc:0]
 python3 -m host.session_manager start --task pick_and_place --hints on

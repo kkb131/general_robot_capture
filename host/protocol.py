@@ -6,6 +6,7 @@ bridge / recorder / fake_xr_client / stream_stats 가 공유하는 wire 포맷�
 
 from __future__ import annotations
 
+import struct
 from typing import Optional
 
 import numpy as np
@@ -18,6 +19,42 @@ EVENT = "event"
 SYNC_PING = "sync_ping"
 SYNC_PONG = "sync_pong"
 HELLO = "hello"
+
+# ── /cam 바이너리 채널 (헤드셋 전면 카메라 — protocol.md §5) ────────────────
+# teleop_dev protocol/cam_protocol.py 계승, 타임스탬프를 XR 클럭 ns(i64)로 변경.
+# 레이아웃: ver u8 | source u8 | seq u16 LE | t_xr_ns i64 LE | JPEG bytes
+CAM_HEADER_FMT = "<BBHq"
+CAM_HEADER_SIZE = struct.calcsize(CAM_HEADER_FMT)     # 12
+CAM_PROTOCOL_VERSION = 1
+CAM_SOURCE_GUM = 0        # getUserMedia + rVFC (전략 A)
+CAM_SOURCE_XRCAM = 1      # WebXR camera-access (전략 B — 현재 프로브만)
+CAM_SOURCE_FAKE = 255     # fake_xr_client 합성 프레임
+# /cam WS 의 TEXT 메시지 타입 (bridge 가 event 토픽으로 재발행)
+CAM_CONFIG = "cam_config"
+CAM_STATS = "cam_stats"
+
+
+def pack_cam_frame(seq: int, t_xr_ns: int, jpeg: bytes,
+                   source: int = CAM_SOURCE_GUM) -> bytes:
+    return struct.pack(CAM_HEADER_FMT, CAM_PROTOCOL_VERSION, source,
+                       seq & 0xFFFF, int(t_xr_ns)) + jpeg
+
+
+def parse_cam_frame(buf: bytes) -> dict:
+    """→ {ver, source, seq, t_xr_ns, jpeg}. 짧은 버퍼/버전 불일치 ValueError."""
+    if len(buf) < CAM_HEADER_SIZE:
+        raise ValueError("cam frame too short: %dB" % len(buf))
+    ver, source, seq, t_xr_ns = struct.unpack_from(CAM_HEADER_FMT, buf)
+    if ver != CAM_PROTOCOL_VERSION:
+        raise ValueError("cam protocol version %d != %d"
+                         % (ver, CAM_PROTOCOL_VERSION))
+    return {"ver": ver, "source": source, "seq": seq,
+            "t_xr_ns": t_xr_ns, "jpeg": buf[CAM_HEADER_SIZE:]}
+
+
+def cam_seq_gap(prev: int, cur: int) -> int:
+    """연속 seq(u16, wrap) 간 유실 프레임 수 (정상 연속이면 0)."""
+    return (cur - prev - 1) & 0xFFFF
 
 # pinch 정규화 상수 (capture.js 와 미러 — protocol.md 문서화)
 PINCH_D_OPEN = 0.17    # wrist–index-tip 거리(m): 이보다 멀면 pinch=0

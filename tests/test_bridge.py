@@ -18,11 +18,15 @@ async def _collect_sub(endpoint: str, out: list, stop: asyncio.Event) -> None:
     try:
         while not stop.is_set():
             try:
-                topic, payload = await asyncio.wait_for(
+                parts = await asyncio.wait_for(
                     sub.recv_multipart(), timeout=0.2)
-                out.append((topic.decode(), json.loads(payload)))
             except asyncio.TimeoutError:
                 continue
+            topic = parts[0].decode()
+            if topic == "cam":     # 3-part: [topic, meta_json, jpeg]
+                out.append((topic, json.loads(parts[1]), parts[2]))
+            else:                  # 2-part: [topic, json]
+                out.append((topic, json.loads(parts[1])))
     finally:
         sub.close(0)
 
@@ -105,3 +109,79 @@ def test_healthz(ephemeral_cfg):
 
     doc = asyncio.run(scenario())
     assert doc["client_connected"] is False
+    assert doc["cam_connected"] is False
+
+
+# ── /cam 바이너리 채널 ─────────────────────────────────────────────────
+
+
+def test_cam_route_publishes_3part_with_host_stamp(ephemeral_cfg):
+    from host import protocol
+
+    async def scenario():
+        import aiohttp
+        bridge = Bridge(ephemeral_cfg)
+        await bridge.start()
+        msgs: list = []
+        stop = asyncio.Event()
+        collector = asyncio.create_task(
+            _collect_sub(ephemeral_cfg.zmq_data, msgs, stop))
+        await asyncio.sleep(0.3)
+
+        url = "ws://127.0.0.1:%d/cam" % bridge.ws_port
+        async with aiohttp.ClientSession() as s:
+            async with s.ws_connect(url) as ws:
+                # cam_config TEXT → event 재발행
+                await ws.send_str(json.dumps(
+                    {"type": "cam_config", "width": 640, "height": 480,
+                     "fps": 30, "ts_source": "capture"}))
+                for seq in range(5):
+                    await ws.send_bytes(protocol.pack_cam_frame(
+                        seq, 10 ** 9 + seq * 33_000_000,
+                        b"\xff\xd8jpg%d" % seq,
+                        source=protocol.CAM_SOURCE_FAKE))
+                # 손상 프레임(짧은 버퍼)은 드랍되어야 함
+                await ws.send_bytes(b"xx")
+                await asyncio.sleep(0.4)
+        stop.set()
+        await collector
+        await bridge.stop()
+        return msgs
+
+    msgs = asyncio.run(scenario())
+    cams = [m for m in msgs if m[0] == "cam"]
+    events = [m[1] for m in msgs if m[0] == "event"]
+
+    assert len(cams) == 5, "손상 프레임 제외 5개"
+    for i, (_, meta, jpeg) in enumerate(cams):
+        assert meta["seq"] == i
+        assert meta["t_xr_ns"] == 10 ** 9 + i * 33_000_000
+        assert isinstance(meta["t_host_ns"], int)
+        assert meta["n_bytes"] == len(jpeg)
+        assert jpeg == b"\xff\xd8jpg%d" % i
+    cfg_events = [e for e in events if e.get("name") == "cam_config"]
+    assert len(cfg_events) == 1
+    assert cfg_events[0]["detail"]["ts_source"] == "capture"
+
+
+def test_cam_route_refuses_second_client_pose_independent(ephemeral_cfg):
+    async def scenario():
+        import aiohttp
+        bridge = Bridge(ephemeral_cfg)
+        await bridge.start()
+        cam_url = "ws://127.0.0.1:%d/cam" % bridge.ws_port
+        pose_url = "ws://127.0.0.1:%d/ws" % bridge.ws_port
+        async with aiohttp.ClientSession() as s:
+            async with s.ws_connect(cam_url):
+                # 두 번째 cam 클라이언트 거부
+                with pytest.raises(aiohttp.WSServerHandshakeError):
+                    await s.ws_connect(cam_url)
+                # pose 슬롯은 독립 — cam 연결 중에도 접속 가능
+                async with s.ws_connect(pose_url):
+                    async with s.get("http://127.0.0.1:%d/healthz"
+                                     % bridge.ws_port) as r:
+                        doc = await r.json()
+                    assert doc["cam_connected"] and doc["client_connected"]
+        await bridge.stop()
+
+    asyncio.run(scenario())

@@ -69,3 +69,40 @@ def test_pinch_from_distance():
     mid = protocol.pinch_from_distance(
         (protocol.PINCH_D_OPEN + protocol.PINCH_D_CLOSED) / 2)
     assert abs(mid - 0.5) < 1e-9
+
+
+# ── /cam 바이너리 프레이밍 ─────────────────────────────────────────────
+
+
+def test_cam_frame_pack_parse_roundtrip():
+    jpeg = b"\xff\xd8fakejpeg\xff\xd9"
+    buf = protocol.pack_cam_frame(42, 123_456_789_000, jpeg,
+                                  source=protocol.CAM_SOURCE_FAKE)
+    assert len(buf) == protocol.CAM_HEADER_SIZE + len(jpeg)
+    got = protocol.parse_cam_frame(buf)
+    assert got["ver"] == protocol.CAM_PROTOCOL_VERSION
+    assert got["source"] == protocol.CAM_SOURCE_FAKE
+    assert got["seq"] == 42
+    assert got["t_xr_ns"] == 123_456_789_000
+    assert got["jpeg"] == jpeg
+
+    # 빈 payload / seq wrap (u16)
+    empty = protocol.parse_cam_frame(protocol.pack_cam_frame(65536 + 3, 1, b""))
+    assert empty["jpeg"] == b"" and empty["seq"] == 3
+
+
+def test_cam_frame_rejects_short_and_bad_version():
+    import pytest
+    with pytest.raises(ValueError):
+        protocol.parse_cam_frame(b"short")
+    bad = bytearray(protocol.pack_cam_frame(0, 0, b"x"))
+    bad[0] = 99
+    with pytest.raises(ValueError):
+        protocol.parse_cam_frame(bytes(bad))
+
+
+def test_cam_seq_gap_wraps_mod_65536():
+    assert protocol.cam_seq_gap(5, 6) == 0        # 연속
+    assert protocol.cam_seq_gap(5, 8) == 2        # 2개 유실
+    assert protocol.cam_seq_gap(65535, 0) == 0    # wrap 연속
+    assert protocol.cam_seq_gap(65534, 1) == 2    # wrap 걸친 유실
