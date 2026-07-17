@@ -53,6 +53,7 @@ class Bridge:
         self._pending_pongs: "dict[str, asyncio.Future]" = {}
         self._sync_task: Optional[asyncio.Task] = None
         self._last_sync_est: Optional[dict] = None
+        self._last_hello: Optional[dict] = None
         self._last_cam_config: Optional[dict] = None
         self._last_camera_probe: Optional[dict] = None
         self._counts = {"frame": 0, "event": 0, "sync_pong": 0,
@@ -217,6 +218,7 @@ class Bridge:
             ev = {"type": "event", "name": "client_hello",
                   "t_xr_ns": doc.get("t_xr_ns"), "t_host_ns": t_host_ns,
                   "detail": {k: v for k, v in doc.items() if k != "type"}}
+            self._last_hello = ev
             await self._publish("event", ev)
             return
         log.warning("unknown message type: %r", mtype)
@@ -264,10 +266,18 @@ class Bridge:
                               interval_s=self.cfg.sync_interval_s,
                               timeout_s=self.cfg.sync_timeout_s)
 
-    # ── 진단 ────────────────────────────────────────────────────────────
+    # ── 진단 + state 재발행 ─────────────────────────────────────────────
     async def _stats_loop(self) -> None:
+        """1초 주기 rx 로그 + state_republish_s 주기로 1회성 정보 재발행.
+
+        hello/camera_probe/cam_config 는 페이지 로드 시 한 번만 오므로,
+        recorder 가 나중에 (재)시작하면 놓친다. topic `state` 로 캐시를
+        주기 재발행해 recorder 가 복구하게 한다 (events.jsonl 에는 기록
+        안 됨 — recorder 는 state 를 캐시 갱신에만 사용).
+        """
         try:
             prev = dict(self._counts)
+            last_state = 0.0
             while True:
                 await asyncio.sleep(1.0)
                 cur = dict(self._counts)
@@ -277,6 +287,16 @@ class Bridge:
                     log.info("rx/s: frame=%d event=%d pong=%d cam=%d (%.2fMB/s)",
                              d["frame"], d["event"], d["sync_pong"],
                              d["cam"], d["cam_bytes"] / 1e6)
+                now = time.monotonic()
+                if now - last_state >= self.cfg.state_republish_s:
+                    last_state = now
+                    state = {"client_hello": self._last_hello,
+                             "camera_probe": self._last_camera_probe,
+                             "cam_config": self._last_cam_config,
+                             "sync": self._last_sync_est}
+                    if any(v is not None for v in state.values()):
+                        await self._publish("state", {"type": "state",
+                                                      **state})
         except asyncio.CancelledError:
             pass
 

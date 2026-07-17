@@ -185,6 +185,48 @@ def test_ego_main_collision_policy(ephemeral_cfg, tmp_path):
     assert rec2.headset_cam.stream_name == "ego_main"
 
 
+def test_state_topic_restores_caches(recorder_rig):
+    """bridge state 재발행 → recorder 가 device/probe/config 캐시 복구."""
+    cfg, pub = recorder_rig
+    state = {"type": "state",
+             "client_hello": {"detail": {"ua": "restored-ua",
+                                         "app_version": "x/1"}},
+             "camera_probe": {"detail": {"phase": "permission",
+                                         "gum": {"ok": True,
+                                                 "label": "cam0"}}},
+             "cam_config": {"fps": 20, "ts_source": "capture"},
+             "sync": None}
+    pub.send_multipart([b"state", json.dumps(state).encode()])
+    time.sleep(0.3)
+
+    st = request({"cmd": "status"}, cfg)
+    assert st["device"]["ua"] == "restored-ua"
+    assert st["camera_probe"]["phase"] == "permission"
+
+    # start 시 복구된 프로브가 에피소드에 반영
+    r = request({"cmd": "start", "task_label": "freeform"}, cfg)
+    assert r["ok"]
+    assert "rx_hz" in r and "cam_rx_hz" in r     # 빈 에피소드 예방 신호
+    _publish_stream(pub, SyntheticSpec(duration_s=0.5, hz=30, seed=7))
+    time.sleep(0.4)
+    out = request({"cmd": "stop"}, cfg, timeout_s=30.0)
+    ep = Episode.load(out["path"])
+    assert ep.metadata["device"]["camera"]["label"] == "cam0"
+    assert any(e["name"] == "camera_probe" for e in ep.events)
+
+
+def test_ctrl_port_conflict_friendly_exit(ephemeral_cfg):
+    """5557 선점 시 SystemExit + 안내 (스택트레이스 크래시 금지)."""
+    ctx = zmq.Context.instance()
+    blocker = ctx.socket(zmq.REP)
+    blocker.bind(ephemeral_cfg.zmq_ctrl)
+    try:
+        with pytest.raises(SystemExit):
+            Recorder(ephemeral_cfg).run()
+    finally:
+        blocker.close(0)
+
+
 def test_leftover_partial_recovered_on_startup(ephemeral_cfg):
     # 크래시 잔존물 생성
     w = EpisodeWriter(ephemeral_cfg.data_dir, metadata={})

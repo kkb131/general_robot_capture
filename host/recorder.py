@@ -85,7 +85,18 @@ class Recorder:
         sub.connect(self.cfg.zmq_data)
         sub.setsockopt(zmq.SUBSCRIBE, b"")
         rep = ctx.socket(zmq.REP)
-        rep.bind(self.cfg.zmq_ctrl)
+        try:
+            rep.bind(self.cfg.zmq_ctrl)
+        except zmq.ZMQError as e:
+            log.error(
+                "제어 포트 bind 실패 (%s): %s\n"
+                "  → 이미 다른 recorder(또는 demo_synthetic)가 실행 중일 가능성.\n"
+                "  확인: ps aux | grep -E 'host.recorder|demo_synthetic'\n"
+                "  종료 후 재시도하거나 --ctrl 로 다른 포트 지정.",
+                self.cfg.zmq_ctrl, e)
+            sub.close(0)
+            rep.close(0)
+            raise SystemExit(1)
         poller = zmq.Poller()
         poller.register(sub, zmq.POLLIN)
         poller.register(rep, zmq.POLLIN)
@@ -124,6 +135,26 @@ class Recorder:
 
     # ── 데이터 경로 ─────────────────────────────────────────────────────
     def _on_message(self, topic: str, doc: dict) -> None:
+        if topic == "state":
+            # bridge 의 1회성 정보 캐시 재발행 — 캐시 갱신 전용
+            # (events.jsonl 에는 기록하지 않는다)
+            hello = doc.get("client_hello")
+            if hello and not self._device_info:
+                detail = hello.get("detail") or {}
+                self._device_info = {
+                    "model": "Galaxy XR",
+                    "ua": detail.get("ua", ""),
+                    "app_version": detail.get("app_version", "")}
+            probe = doc.get("camera_probe")
+            if probe and self._last_camera_probe is None:
+                self._last_camera_probe = probe
+            cam_cfg = doc.get("cam_config")
+            if cam_cfg:
+                self.headset_cam.on_config(cam_cfg)
+            est = doc.get("sync")
+            if est and self._latest_sync is None:
+                self._latest_sync = est
+            return
         if topic == "frame":
             t_host = doc.get("t_host_ns")
             if isinstance(t_host, int):
@@ -259,8 +290,12 @@ class Recorder:
         if self.cam is not None:
             self.cam.start(self._writer.path)
         log.info("episode started: %s", self._writer.episode_id)
+        # 시작 시점 수신 상태 — 0Hz 면 클라이언트가 세션 미진입 상태
+        st = self._status()
         return {"ok": True, "episode_id": self._writer.episode_id,
-                "path": str(self._writer.path)}
+                "path": str(self._writer.path),
+                "rx_hz": st["rx_hz"], "cam_rx_hz": st["cam_rx_hz"],
+                "clock_synced": self._latest_sync is not None}
 
     def _finalize(self, status: str = "completed") -> dict:
         if self._writer is None:

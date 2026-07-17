@@ -4,6 +4,7 @@
 캡처 인프라. Galaxy XR 로 사람의 실물 작업 시연(head/wrist/hand pose, pinch,
 이벤트)을 기록해 Canonical Episode Schema v1 로 저장한다.
 
+- **운영자 설명서: [docs/USER_GUIDE.md](docs/USER_GUIDE.md)** — 수집 절차·체크리스트·트러블슈팅
 - 스펙: [docs/00 stage0 master spec.md](docs/00%20stage0%20master%20spec.md)
   (스키마 원본) · [docs/01 spec capture app.md](docs/01%20spec%20capture%20app.md) (ENV-A)
 - ENV-B(Isaac Lab)는 별도 repo/도커 — 공유 인터페이스는

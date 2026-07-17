@@ -74,11 +74,37 @@ def cmd_start(cfg: CaptureConfig, task: str, operator: str, hints: bool,
         print("=" * 50)
         print("  P7 시작 힌트:  %s" % hint)
         print("=" * 50)
-    return request(doc, cfg)
+    out = request(doc, cfg)
+    # 빈 에피소드 예방 경고 — pose 는 헤드셋의 immersive 세션(Enter AR)
+    # 중에만 송신된다 (USER_GUIDE.md 참조)
+    if out.get("ok"):
+        if out.get("rx_hz", 0) == 0:
+            print("⚠⚠ pose 수신 0 Hz — 헤드셋에서 [Enter AR] 을 눌러 세션에"
+                  " 들어갔는지 확인하세요. 이대로 stop 하면 빈 에피소드가"
+                  " 됩니다 (QC FAILED).")
+        if out.get("cam_rx_hz", 0) == 0:
+            print("ℹ 카메라 수신 0 Hz — 영상이 필요하면 헤드셋 페이지 §4 의"
+                  " [Probe camera] → [Start camera streaming] 을 누르세요.")
+        if not out.get("clock_synced", True):
+            print("⚠ 클럭 동기 추정 없음 — 헤드셋 WS 연결 여부 확인"
+                  " (bridge 로그의 'clock sync' 라인).")
+    return out
 
 
 def _print(doc: dict) -> None:
     print(json.dumps(doc, indent=2, ensure_ascii=False))
+
+
+def _print_stop(out: dict) -> None:
+    _print(out)
+    if out.get("ok") and not out.get("passed"):
+        errs = " ".join(out.get("errors", []))
+        if "empty" in errs:
+            print("⚠ 빈 스트림으로 QC FAILED — pose 는 헤드셋이 [Enter AR]"
+                  " 세션 중일 때만 기록됩니다. USER_GUIDE.md 트러블슈팅 참조.")
+        if "tracking_reset" in errs:
+            print("⚠ tracking_reset 발생 — 이 에피소드는 실격, 재촬영하세요"
+                  " (R4).")
 
 
 def repl(cfg: CaptureConfig) -> None:
@@ -97,7 +123,7 @@ def repl(cfg: CaptureConfig) -> None:
             op = input("operator id: ").strip()
             _print(cmd_start(cfg, task, op, hints=True, notes=""))
         elif ch == "x":
-            _print(request({"cmd": "stop"}, cfg, timeout_s=30.0))
+            _print_stop(request({"cmd": "stop"}, cfg, timeout_s=30.0))
         elif ch == "f":
             _print(request({"cmd": "mark", "name": "fail"}, cfg))
         elif ch == "i":
@@ -134,6 +160,8 @@ def main(argv=None) -> int:
                         args.hints == "on", args.notes, args.hint_seed)
     elif args.cmd == "stop":
         out = request({"cmd": "stop"}, cfg, timeout_s=30.0)
+        _print_stop(out)
+        return 0 if out.get("ok") else 1
     elif args.cmd == "mark":
         out = request({"cmd": "mark", "name": args.name,
                        "detail": args.detail}, cfg)

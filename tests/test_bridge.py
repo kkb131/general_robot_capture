@@ -164,6 +164,50 @@ def test_cam_route_publishes_3part_with_host_stamp(ephemeral_cfg):
     assert cfg_events[0]["detail"]["ts_source"] == "capture"
 
 
+def test_state_topic_republishes_cached_one_shot_info(ephemeral_cfg):
+    """hello/camera_probe/cam_config 는 1회성 → bridge 가 state 토픽으로
+    주기 재발행해 늦게 시작한 recorder 도 복구 가능해야 함."""
+
+    async def scenario():
+        import aiohttp
+        bridge = Bridge(ephemeral_cfg)
+        await bridge.start()
+        # 1회성 정보 주입 (SUB 는 아직 없음 — 유실 상황 재현)
+        async with aiohttp.ClientSession() as s:
+            async with s.ws_connect("ws://127.0.0.1:%d/ws"
+                                    % bridge.ws_port) as ws:
+                await ws.send_str(json.dumps(
+                    {"type": "hello", "t_xr_ns": 1, "ua": "test-ua",
+                     "app_version": "t/1"}))
+                await ws.send_str(json.dumps(
+                    {"type": "event", "name": "camera_probe", "t_xr_ns": 2,
+                     "detail": {"phase": "initial"}}))
+            async with s.ws_connect("ws://127.0.0.1:%d/cam"
+                                    % bridge.ws_port) as cws:
+                await cws.send_str(json.dumps(
+                    {"type": "cam_config", "fps": 15, "ts_source": "capture"}))
+            await asyncio.sleep(0.3)
+
+            # 이제서야 SUB 조인 (recorder 재시작 시나리오)
+            msgs: list = []
+            stop = asyncio.Event()
+            collector = asyncio.create_task(
+                _collect_sub(ephemeral_cfg.zmq_data, msgs, stop))
+            await asyncio.sleep(1.6)     # stats 루프 1s + 재발행 주기
+            stop.set()
+            await collector
+        await bridge.stop()
+        return msgs
+
+    msgs = asyncio.run(scenario())
+    states = [m[1] for m in msgs if m[0] == "state"]
+    assert states, "state 토픽 재발행 없음"
+    st = states[-1]
+    assert st["client_hello"]["detail"]["ua"] == "test-ua"
+    assert st["camera_probe"]["detail"]["phase"] == "initial"
+    assert st["cam_config"]["fps"] == 15
+
+
 def test_cam_route_refuses_second_client_pose_independent(ephemeral_cfg):
     async def scenario():
         import aiohttp

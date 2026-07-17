@@ -30,6 +30,9 @@ class CaptureConfig:
     sync_interval_s: float = 0.05
     sync_timeout_s: float = 2.0
     resync_period_s: float = 60.0
+    # hello/camera_probe/cam_config 캐시 재발행 주기 (state 토픽 —
+    # recorder 가 나중에 (재)시작해도 1회성 정보를 복구)
+    state_republish_s: float = 10.0
     # recorder
     flush_interval_s: float = 10.0
     stats_window_s: float = 2.0                  # status 의 Hz 계산 윈도

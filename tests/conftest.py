@@ -21,5 +21,6 @@ def ephemeral_cfg(tmp_path):
         data_dir=tmp_path / "episodes",
         sync_n=8, sync_interval_s=0.01, sync_timeout_s=0.5,
         resync_period_s=1.0,
+        state_republish_s=0.1,
         flush_interval_s=1.0,
     )
