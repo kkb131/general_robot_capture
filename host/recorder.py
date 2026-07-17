@@ -1,0 +1,302 @@
+"""recorder — ZMQ SUB → canonical_schema 기록 (스펙 T-A3), 에피소드 소유자.
+
+토폴로지:
+    bridge PUB(frame/event/sync) → SUB(여기)
+    session_manager REQ → REP(여기, 제어: start/stop/mark/status/abort)
+
+설계 결정:
+- 에피소드 라이프사이클(ID 생성/flush/finalize/복구)은 전부 이 프로세스가
+  소유한다. session_manager 는 무상태 CLI (REQ 한 발씩).
+- pose 의 t_ns 는 **XR 디바이스 클럭**(t_xr_ns) — 마스터 P3. 호스트 클럭과의
+  관계는 clock_sync.json 이 담당 (부호: t_host_ns = t_xr_ns - offset_ns).
+- 클럭 동기 추정은 armed 여부와 무관하게 최신값을 캐시 → start 시 seed.
+  (bridge 는 WS 연결 직후 동기를 돌리므로 에피소드 시작 전에 이미 존재)
+- 크래시 안전: EpisodeWriter 의 부분 flush(10s) + 기동 시 recover_all().
+- stop 응답에 인라인 validator 요약 포함 → 수집 현장에서 즉시 QC 판정.
+
+실행: python3 -m host.recorder [--out data/episodes] [--cam uvc:0|realsense]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import subprocess
+import threading
+import time
+from collections import deque
+from pathlib import Path
+from typing import Optional
+
+import zmq
+
+from canonical_schema import Episode, EpisodeWriter
+from . import protocol
+from .config import CaptureConfig
+
+log = logging.getLogger("recorder")
+
+
+def _capture_env_commit() -> str:
+    env = os.environ.get("CAPTURE_ENV_COMMIT")
+    if env:
+        return env
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "HEAD"],
+            cwd=Path(__file__).resolve().parent, text=True,
+            stderr=subprocess.DEVNULL).strip()
+    except (subprocess.SubprocessError, OSError):
+        return "unknown"
+
+
+class Recorder:
+    def __init__(self, cfg: Optional[CaptureConfig] = None, cam=None):
+        self.cfg = cfg or CaptureConfig()
+        self.cam = cam                       # CamRecorder (선택, host.cam_recorder)
+        self._writer: Optional[EpisodeWriter] = None
+        self._device_info: dict = {}
+        self._latest_sync: Optional[dict] = None
+        self._ring: "deque[tuple[int, str]]" = deque(maxlen=8192)
+        self._last_frame_host_ns: Optional[int] = None
+        self._stop_flag = threading.Event()
+        self._frames_recorded = 0
+
+    # ── 메인 루프 ───────────────────────────────────────────────────────
+    def run(self) -> None:
+        recovered = EpisodeWriter.recover_all(self.cfg.data_dir)
+        for p in recovered:
+            log.warning("recovered leftover episode → %s", p)
+
+        ctx = zmq.Context.instance()
+        sub = ctx.socket(zmq.SUB)
+        sub.connect(self.cfg.zmq_data)
+        sub.setsockopt(zmq.SUBSCRIBE, b"")
+        rep = ctx.socket(zmq.REP)
+        rep.bind(self.cfg.zmq_ctrl)
+        poller = zmq.Poller()
+        poller.register(sub, zmq.POLLIN)
+        poller.register(rep, zmq.POLLIN)
+        log.info("recorder up: SUB %s, REP %s, out=%s",
+                 self.cfg.zmq_data, self.cfg.zmq_ctrl, self.cfg.data_dir)
+
+        try:
+            while not self._stop_flag.is_set():
+                socks = dict(poller.poll(timeout=100))
+                if sub in socks:
+                    # 밀린 메시지 일괄 드레인
+                    while True:
+                        try:
+                            topic, payload = sub.recv_multipart(zmq.NOBLOCK)
+                        except zmq.Again:
+                            break
+                        self._on_message(topic.decode(),
+                                         json.loads(payload))
+                if rep in socks:
+                    req = rep.recv_json()
+                    rep.send_json(self._handle_ctrl(req))
+                if self._writer is not None:
+                    self._writer.maybe_flush()
+        finally:
+            if self._writer is not None:
+                log.warning("shutdown while recording — aborting to quarantine")
+                self._abort()
+            sub.close(0)
+            rep.close(0)
+
+    def stop(self) -> None:
+        self._stop_flag.set()
+
+    # ── 데이터 경로 ─────────────────────────────────────────────────────
+    def _on_message(self, topic: str, doc: dict) -> None:
+        if topic == "frame":
+            t_host = doc.get("t_host_ns")
+            if isinstance(t_host, int):
+                self._last_frame_host_ns = t_host
+                self._ring.append((t_host, "frame"))
+            if self._writer is not None:
+                self._record_frame(doc)
+        elif topic == "event":
+            self._on_event(doc)
+        elif topic == "sync":
+            est = doc.get("estimate")
+            if est:
+                self._latest_sync = est
+                if self._writer is not None:
+                    self._writer.add_clock_sync_estimate(est)
+
+    def _record_frame(self, doc: dict) -> None:
+        errs = protocol.validate_frame(doc)
+        if errs:
+            log.warning("malformed frame dropped: %s", errs[:3])
+            return
+        w = self._writer
+        t = int(doc["t_xr_ns"])
+        hp, hq = protocol.parse_head(doc)
+        w.append_pose("head", t, hp, hq, True)
+        for side in ("left", "right"):
+            p, q, valid = protocol.parse_wrist(doc, side)
+            w.append_pose("wrist_" + side, t, p, q, valid)
+            hand = protocol.parse_hand(doc, side)
+            if hand is not None:
+                joints7, valid25, radius25 = hand
+                w.append_hand("hand_" + side, t, joints7, valid25, radius25)
+        pl, pr, rl, rr = protocol.parse_pinch(doc)
+        w.append_grasp(t, pl, pr, rl, rr)
+        self._frames_recorded += 1
+
+    def _on_event(self, doc: dict) -> None:
+        name = doc.get("name", "")
+        if name == "client_hello":
+            detail = doc.get("detail") or {}
+            self._device_info = {"model": "Galaxy XR",
+                                 "ua": detail.get("ua", ""),
+                                 "app_version": detail.get("app_version", "")}
+        if self._writer is None:
+            return
+        t_xr = doc.get("t_xr_ns")
+        if isinstance(t_xr, int):
+            t_ns, clock = t_xr, "xr"
+        else:
+            t_ns, clock = int(doc.get("t_host_ns") or
+                              time.monotonic_ns()), "host"
+        self._writer.append_event(
+            name or "unknown", t_ns, clock=clock,
+            t_host_ns=doc.get("t_host_ns"), detail=doc.get("detail", ""),
+            source=doc.get("source", "xr_client"))
+
+    # ── 제어 (REP) ──────────────────────────────────────────────────────
+    def _handle_ctrl(self, req: dict) -> dict:
+        cmd = req.get("cmd")
+        try:
+            if cmd == "start":
+                return self._start(req)
+            if cmd == "stop":
+                return self._finalize(status=req.get("status", "completed"))
+            if cmd == "abort":
+                return self._abort()
+            if cmd == "mark":
+                return self._mark(req)
+            if cmd == "status":
+                return self._status()
+            return {"ok": False, "error": "unknown cmd %r" % cmd}
+        except Exception as e:            # REP 는 반드시 응답해야 함
+            log.exception("ctrl %r failed", cmd)
+            return {"ok": False, "error": "%s: %s" % (type(e).__name__, e)}
+
+    def _start(self, req: dict) -> dict:
+        if self._writer is not None:
+            return {"ok": False, "error": "already recording %s"
+                    % self._writer.episode_id}
+        meta = {
+            "task_label": req.get("task_label", "freeform"),
+            "device": self._device_info or {"model": "unknown"},
+            "capture_env": _capture_env_commit(),
+            "operator_id": req.get("operator_id", ""),
+            "notes": req.get("notes", ""),
+        }
+        if req.get("start_hint"):
+            meta["start_hint"] = req["start_hint"]
+        self._writer = EpisodeWriter(
+            self.cfg.data_dir, metadata=meta,
+            flush_interval_s=self.cfg.flush_interval_s)
+        self._frames_recorded = 0
+        if self._latest_sync:
+            self._writer.add_clock_sync_estimate(self._latest_sync)
+        self._writer.append_event("episode_start", time.monotonic_ns(),
+                                  clock="host", detail=req.get("task_label", ""),
+                                  source="recorder")
+        if self.cam is not None:
+            self.cam.start(self._writer.path)
+        log.info("episode started: %s", self._writer.episode_id)
+        return {"ok": True, "episode_id": self._writer.episode_id,
+                "path": str(self._writer.path)}
+
+    def _finalize(self, status: str = "completed") -> dict:
+        if self._writer is None:
+            return {"ok": False, "error": "not recording"}
+        cam_report = None
+        if self.cam is not None:
+            cam_report = self.cam.stop()
+        self._writer.append_event("episode_stop", time.monotonic_ns(),
+                                  clock="host", detail=status,
+                                  source="recorder")
+        path = self._writer.finalize(status=status)
+        self._writer = None
+        # 인라인 QC 요약 — 현장에서 즉시 합격 판정
+        report = Episode.load(path).validate()
+        summary = {
+            s.name: {"n": s.n_samples, "hz": round(s.mean_hz, 1),
+                     "drop": round(s.drop_rate, 4)}
+            for s in report.streams.values()}
+        log.info("episode finalized: %s passed=%s frames=%d",
+                 path.name, report.passed, self._frames_recorded)
+        return {"ok": True, "path": str(path), "passed": report.passed,
+                "errors": report.all_errors(), "warnings": report.warnings,
+                "streams": summary, "frames": self._frames_recorded,
+                "cam": cam_report}
+
+    def _abort(self) -> dict:
+        if self._writer is None:
+            return {"ok": False, "error": "not recording"}
+        if self.cam is not None:
+            self.cam.stop()
+        path = self._writer.abort()
+        self._writer = None
+        log.info("episode aborted → %s", path)
+        return {"ok": True, "path": str(path)}
+
+    def _mark(self, req: dict) -> dict:
+        if self._writer is None:
+            return {"ok": False, "error": "not recording"}
+        name = req.get("name", "user_mark")
+        self._writer.append_event("user_mark", time.monotonic_ns(),
+                                  clock="host", detail=name,
+                                  source="operator")
+        return {"ok": True, "marked": name}
+
+    def _status(self) -> dict:
+        now = time.monotonic_ns()
+        win_ns = int(self.cfg.stats_window_s * 1e9)
+        n_win = sum(1 for (t, k) in self._ring
+                    if k == "frame" and now - t <= win_ns)
+        fresh_ms = (None if self._last_frame_host_ns is None
+                    else (now - self._last_frame_host_ns) / 1e6)
+        return {
+            "ok": True,
+            "recording": self._writer is not None,
+            "episode_id": (self._writer.episode_id
+                           if self._writer else None),
+            "frames_recorded": self._frames_recorded,
+            "rx_hz": round(n_win / self.cfg.stats_window_s, 1),
+            "last_frame_age_ms": (round(fresh_ms, 1)
+                                  if fresh_ms is not None else None),
+            "clock_sync": self._latest_sync,
+            "device": self._device_info,
+        }
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO,
+                        format="%(asctime)s %(name)s %(levelname)s %(message)s")
+    ap = argparse.ArgumentParser(description="episode recorder (T-A3)")
+    ap.add_argument("--out", default=None, help="에피소드 저장 루트")
+    ap.add_argument("--zmq", default=None, help="bridge PUB endpoint")
+    ap.add_argument("--ctrl", default=None, help="제어 REP endpoint")
+    ap.add_argument("--cam", default=None,
+                    help="uvc:<idx>|realsense[:serial]|file:<path> — 외부 카메라(R1-③)")
+    args = ap.parse_args()
+
+    cfg = CaptureConfig().with_overrides(
+        data_dir=args.out, zmq_data=args.zmq, zmq_ctrl=args.ctrl)
+    cam = None
+    if args.cam:
+        from .cam_recorder import make_cam_recorder
+        cam = make_cam_recorder(args.cam)
+    Recorder(cfg, cam=cam).run()
+
+
+if __name__ == "__main__":
+    main()
