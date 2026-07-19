@@ -74,6 +74,17 @@ p = synthetic.write_synthetic_episode(root, synthetic.SyntheticSpec(duration_s=1
     **ts parquet 이 시간의 원본**이다 (nominal fps 와 실제 도착 간격의
     차이는 정상).
 
+11. **단일 디바이스(단독 수집) clock_sync**: 헤드셋 온디바이스 기록
+    (`tools/import_episode` 로 변환)은 pose 와 카메라가 같은 디바이스 클럭을
+    쓰므로 클럭 동기가 무의미하다. 이 경우 clock_sync.json 은:
+    ```json
+    {"method": "single_device", "estimates": [],
+     "adopted": {"offset_ns": 0, "method": "single_device",
+                 "note": "standalone capture — 단일 클럭"}}
+    ```
+    validator 는 adopted 가 non-null 이면 통과한다. ENV-B 로더는
+    `method == "single_device"` 이면 오프셋 보정을 생략하면 된다.
+
 ## 크래시 안전 계약
 
 - 기록 중 디렉토리는 `<id>.partial/`, 10초 주기 part parquet 배출.

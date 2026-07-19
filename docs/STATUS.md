@@ -72,6 +72,30 @@ VideoFrame 스트림을 Worker 로 transfer, 스케일/JPEG/WS 송신 전체를 
 MSTP 미지원 브라우저 폴백으로 유지 (`?cam_pipeline=main` 강제 가능).
 Galaxy XR 판정은 미실시 (다음 실기).
 
+## 단독 수집 PoC (2026-07-19 구현 — standalone_capture_feasibility 1단계)
+
+PC 없이 수집: `?mode=local`(또는 both) → OPFS 로컬 기록 → Downloads 반출
+→ USB MTP → `tools/import_episode` 가 canonical 에피소드로 변환.
+
+| 구성 | 파일 | 상태 |
+|---|---|---|
+| pose/meta 저장 워커 | `xr_client/rec_worker.js` | ✅ (SyncAccessHandle, 1s flush) |
+| 모드/에피소드/반출 UI | `xr_client/local_rec.js` + index.html §5 | ✅ (에피소드=세션, gzip 반출) |
+| 캠 OPFS 싱크 | `cam_worker.js` (u32 len + 12B헤더 + JPEG) | ✅ (ws/opfs 동시) |
+| 공유 프레임 분해 | `host/frame_writer.py` (recorder 와 동일 코드) | ✅ |
+| PC 임포터 | `tools/import_episode.py` (+`mux_cam_packets`) | ✅ 테스트 10종 |
+| 클럭 | 단일 기기 → clock_sync=single_device (clarification #11) | ✅ |
+
+설계 결정 추가:
+12. **배치 flush 는 XR rAF 에서 구동** — immersive 중 메인스레드 타이머
+    스로틀링(실측 교훈) 때문. tick() 이 onFrame 에서 호출됨.
+13. **pose float 6자리 반올림** (emit) — jsonl 30분 1.1GB → ~0.4GB,
+    WS 대역폭도 동일 절감. µm 정밀도라 손실 무의미.
+14. **임포터는 mux_cam_packets(동기) 사용** — HeadsetCamSink 의 bounded
+    queue 는 파일 속도 유입에서 oldest-drop 이라 임포트에 쓰면 무손실 위반.
+실기 PoC 체크리스트(5항)는 USER_GUIDE §8 참조 — ①오프라인 5분 루프
+②30분 소크 ③500MB 반출 ④크래시 복구 ⑤both 모드 A/B.
+
 ## 실기 검증 순서 (헤드셋 도착 후 W1 체크)
 
 1. `python3 -m tools.serve_client --adb` → 헤드셋 Chrome `http://localhost:8443/`

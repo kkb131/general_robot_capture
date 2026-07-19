@@ -156,7 +156,63 @@ episode_YYYYMMDD_HHMMSS_xxxxxx/
 | stop 이 오래 걸림/타임아웃 | 대용량 flush 중 | 30초까지 대기. 반복되면 recorder 로그 확인 |
 | rerun 뷰어가 안 뜸 (도커) | GUI 없음 | `tools.inspect_episode` 사용(§5) 또는 `--save ep.rrd` 후 로컬 PC 에서 열기 |
 
-## 8. ENV-B 인계
+## 8. 단독 수집 모드 (PC 없이 — standalone PoC)
+
+PC 연결 없이 헤드셋 브라우저가 **OPFS 로컬 저장소**에 기록하고, 나중에
+USB 로 파일을 옮기는 모드. (근거/한계: docs/standalone_capture_feasibility.md)
+
+### 절차
+
+```
+[사전 1회, USB 연결 상태]
+  serve_client --adb 로 페이지 로드 → http://localhost:8443/?mode=local
+  (both = 스트리밍 병행. 페이지를 새로 고치지 않는 한 USB 뽑아도 페이지 유지)
+
+[수집 — USB 뽑고!]
+  1. §5 에서 task / operator 선택
+  2. (영상 필요 시) §4 Probe camera → Start camera streaming
+  3. Enter AR → 에피소드 자동 시작 (에피소드 = XR 세션)
+  4. 시연 수행 (user_mark 제스처 = 같은 손 select 2회)
+  5. 세션 종료 → 자동 저장, §5 에 요약 표시 (frames/cam 패킷 수 확인!
+     "카메라 0패킷" 경고가 뜨면 영상이 없는 것)
+
+[반출]
+  6. §5 목록에서 [내보내기] → Downloads 폴더에 3개 파일
+     (<id>.pose.a2.jsonl.gz / <id>.cam.bin / <id>.meta.json)
+     ⚠ 브라우저의 "여러 파일 다운로드 허용" 프롬프트 승인 필요
+  7. USB 연결 → MTP 로 Downloads 를 PC 에 복사
+
+[PC 변환]
+  8. python3 -m tools.import_episode <복사한 폴더> --out data/episodes
+     → canonical 에피소드 생성 + QC 판정 (기존 qc/inspect 도구 그대로 사용)
+  9. 임포트 성공 확인 후 §5 에서 [삭제] 로 헤드셋 공간 회수
+```
+
+### 규칙/제약
+
+- **에피소드 = XR 세션**: Enter AR 이 시작, 세션 종료가 저장. 세션에 안
+  들어가면 아무것도 기록되지 않는다 (스트리밍 모드와 동일 원리).
+- 클럭 동기 불필요 — 단일 기기 기록 (임포터가 clock_sync 를 single_device
+  로 기록, canonical_schema README clarification #11).
+- **USB 뽑은 상태에서 페이지를 새로고침하면 페이지가 죽는다** (서빙 PC 가
+  없으므로). OPFS 데이터는 살아있으니 USB 재연결 후 다시 열면 반출 가능.
+- 용량 감각: pose ≈ 0.4GB/30분(압축 전), 캠 JPEG ≈ 1.5MB/s. §5 하단
+  usage 로 확인. 크래시 시에도 1초 주기 flush 라 직전까지 복구된다
+  (임포터가 절단 꼬리를 경고와 함께 수용).
+
+### PoC 실기 체크리스트 (최초 검증 시)
+
+- [ ] ① 완전 오프라인 루프: USB 뽑고 5분 세션 → 반출 → MTP → 임포트 → QC PASSED
+- [ ] ② 30분 소크 ×2: pose/cam 파일 크기 선형 증가, 캠 패킷 레이트가 세션
+      내내 목표 fps 유지 (= 워커 비스로틀 증명), 발열/배터리 기록
+- [ ] ③ 500MB+ 반출: a[download] 성공 여부 + MTP 복사 후 파일 크기 대조
+      (실패 시 폴백: USB 연결 후 mode=both 로 재수집 또는 adb pull 경로 협의)
+- [ ] ④ 크래시 복구: 세션 중 브라우저 강제 종료 → 재실행 → 반출 → 임포트가
+      절단 경고와 함께 성공하는지
+- [ ] ⑤ A/B 대조: mode=both 로 같은 세션을 스트리밍+로컬 동시 기록 →
+      두 에피소드의 QC 지표 비교 (프레임 수/Hz 동등성)
+
+## 9. ENV-B 인계
 
 QC **통과** 에피소드 디렉토리만 그대로 복사/아카이브해 전달한다.
 `_quarantine/`, `*.partial/`, `derived/` 는 인계 대상이 아니다
