@@ -232,6 +232,91 @@ class CamRecorder:
         return report
 
 
+def mux_cam_packets(episode_dir, packets, config=None,
+                    stream_name: str = "ego_main",
+                    extra_meta=None) -> dict:
+    """캠 패킷 iterable → mp4 + ts parquet + sidecar meta (동기, 무손실).
+
+    오프라인 임포트 전용 — HeadsetCamSink 는 라이브용 bounded queue 라
+    파일 속도 유입에서 oldest-drop 이 발생하므로 임포트에 쓰면 안 된다.
+
+    Args:
+        packets: iterable of (meta_dict{seq?, t_xr_ns}, jpeg_bytes)
+        config: cam_config detail (fps/ts_source/width/height 등, 선택)
+    Returns:
+        report dict (frames/ts_rows/seq_lost/dropped_shape + 타이밍 통계)
+    """
+    import cv2
+
+    config = dict(config or {})
+    out_dir = Path(episode_dir) / "video"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    writer = None
+    shape = None
+    t_ns: "list[int]" = []
+    n_frames = 0
+    dropped_shape = 0
+    dropped_decode = 0
+    seq_lost = 0
+    prev_seq = None
+
+    for meta, jpeg in packets:
+        frame = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8),
+                             cv2.IMREAD_COLOR)
+        if frame is None:
+            dropped_decode += 1
+            continue
+        h, w = frame.shape[:2]
+        if writer is None:
+            shape = (w, h)
+            fps = float(config.get("fps") or 30.0)
+            writer = cv2.VideoWriter(
+                str(out_dir / (stream_name + ".mp4")),
+                cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+        elif (w, h) != shape:
+            dropped_shape += 1
+            continue
+        seq = meta.get("seq")
+        if seq is not None:
+            if prev_seq is not None:
+                seq_lost += cam_seq_gap(prev_seq, seq)
+            prev_seq = seq
+        writer.write(frame)
+        t_ns.append(int(meta["t_xr_ns"]))
+        n_frames += 1
+
+    if writer is not None:
+        writer.release()
+
+    report = {"ok": True, "stream": stream_name, "active": n_frames > 0,
+              "frames": n_frames, "ts_rows": len(t_ns),
+              "seq_lost": seq_lost, "dropped_shape": dropped_shape,
+              "dropped_decode": dropped_decode}
+    if n_frames == 0:
+        return report
+
+    nominal_fps = config.get("fps")
+    if not nominal_fps and len(t_ns) > 1:
+        median_dt = float(np.median(np.diff(np.asarray(t_ns, dtype=np.int64))))
+        nominal_fps = 1e9 / median_dt if median_dt > 0 else 30.0
+    nominal_fps = float(nominal_fps or 30.0)
+
+    _write_video_ts(out_dir / (stream_name + "_ts.parquet"), t_ns)
+    meta_doc = {"source": "headset", "clock": "xr",
+                "ts_source": config.get("ts_source", "unknown"),
+                "nominal_fps": nominal_fps,
+                "width": shape[0], "height": shape[1],
+                "n_frames": n_frames, "seq_lost": seq_lost,
+                "dropped_shape": dropped_shape, "encoder": "mp4v",
+                "config": config}
+    meta_doc.update(extra_meta or {})
+    (out_dir / (stream_name + ".meta.json")).write_text(
+        json.dumps(meta_doc, indent=2), encoding="utf-8")
+    report.update(_timing_stats(t_ns, nominal_fps))
+    return report
+
+
 class HeadsetCamSink:
     """헤드셋 캠 JPEG 스트림(ZMQ topic `cam`)의 수동 싱크 (R1-①).
 

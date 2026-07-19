@@ -36,6 +36,7 @@ from canonical_schema import Episode, EpisodeWriter
 from . import protocol
 from .cam_recorder import HeadsetCamSink
 from .config import CaptureConfig
+from .frame_writer import write_frame
 
 log = logging.getLogger("recorder")
 
@@ -209,23 +210,12 @@ class Recorder:
             self.headset_cam.on_frame(meta, jpeg)
 
     def _record_frame(self, doc: dict) -> None:
-        errs = protocol.validate_frame(doc)
+        # 분해 로직은 frame_writer.write_frame 이 단일 정의처
+        # (오프라인 임포터 tools/import_episode 와 공유)
+        errs = write_frame(self._writer, doc)
         if errs:
             log.warning("malformed frame dropped: %s", errs[:3])
             return
-        w = self._writer
-        t = int(doc["t_xr_ns"])
-        hp, hq = protocol.parse_head(doc)
-        w.append_pose("head", t, hp, hq, True)
-        for side in ("left", "right"):
-            p, q, valid = protocol.parse_wrist(doc, side)
-            w.append_pose("wrist_" + side, t, p, q, valid)
-            hand = protocol.parse_hand(doc, side)
-            if hand is not None:
-                joints7, valid25, radius25 = hand
-                w.append_hand("hand_" + side, t, joints7, valid25, radius25)
-        pl, pr, rl, rr = protocol.parse_pinch(doc)
-        w.append_grasp(t, pl, pr, rl, rr)
         self._frames_recorded += 1
 
     def _on_event(self, doc: dict) -> None:
