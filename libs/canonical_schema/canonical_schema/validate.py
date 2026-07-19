@@ -48,6 +48,12 @@ class QCConfig:
     valid_ratio_warn: float = 0.50
     jitter_dt_p95_warn_ms: float = 40.0
     allow_tracking_reset: bool = False
+    # 스트림 시작 후 이 시간 안의 tracking_reset 은 실격(R4) 대신 경고 —
+    # 세션 초기화 시 런타임이 reference space 를 정착시키며 reset 을
+    # 발사하는 패턴(Quest 3 실측: 시작 +93ms). R4 의 의도는 "시연 중"
+    # 불연속이며, 초기 리셋 이전 프레임은 소비자가 스킵하면 된다
+    # (clarification #12). 0 으로 두면 종전대로 전부 실격.
+    tracking_reset_grace_s: float = 2.0
     require_clock_sync: bool = True
 
 
@@ -271,12 +277,33 @@ def validate(episode, config: Optional[QCConfig] = None) -> QCReport:
         if not cs or not cs.get("adopted"):
             report.errors.append("clock_sync.json has no adopted offset")
 
-    # 4. 이벤트 (P5 / R4)
+    # 4. 이벤트 (P5 / R4) — 초기 정착 리셋은 유예 (clarification #12)
+    t0_pose = None
+    head_path = episode.path / STREAM_PATHS["head"]
+    if head_path.exists():
+        try:
+            df_head = episode.stream("head")
+            if len(df_head):
+                t0_pose = int(df_head["t_ns"].min())
+        except Exception:
+            t0_pose = None
+    grace_ns = cfg.tracking_reset_grace_s * 1e9
     for ev in episode.events:
         if ev.get("name") == "tracking_reset" and not cfg.allow_tracking_reset:
-            report.errors.append(
-                "tracking_reset event at t_ns=%s (R4: 에피소드 실격)"
-                % ev.get("t_ns"))
+            t_ev = ev.get("t_ns")
+            if (t0_pose is not None and isinstance(t_ev, int)
+                    and t_ev - t0_pose <= grace_ns):
+                n_before = int((df_head["t_ns"] < t_ev).sum())
+                report.warnings.append(
+                    "tracking_reset at t_ns=%s — 시작 +%.0fms (유예 %.1fs 내, "
+                    "초기 정착 리셋으로 판정. 이전 %d프레임은 다른 W 기준 — "
+                    "소비 시 스킵할 것)"
+                    % (t_ev, (t_ev - t0_pose) / 1e6,
+                       cfg.tracking_reset_grace_s, n_before))
+            else:
+                report.errors.append(
+                    "tracking_reset event at t_ns=%s (R4: 에피소드 실격)"
+                    % t_ev)
 
     hz_hint = meta.get("expected_hz")
 

@@ -115,9 +115,10 @@ def test_metadata_missing_field_fails(episode):
 
 
 def test_tracking_reset_disqualifies(tmp_path):
+    """유예(기본 2s) 이후의 리셋 = R4 실격."""
     path = write_synthetic_episode(
-        tmp_path, SyntheticSpec(duration_s=3.0, hz=30, jitter_ns=0,
-                                tracking_reset_at_s=1.5))
+        tmp_path, SyntheticSpec(duration_s=5.0, hz=30, jitter_ns=0,
+                                tracking_reset_at_s=3.0))
     ep = Episode.load(path)
     r = ep.validate()
     assert not r.passed
@@ -125,6 +126,21 @@ def test_tracking_reset_disqualifies(tmp_path):
     # config 완화 시 통과
     r2 = ep.validate(QCConfig(allow_tracking_reset=True))
     assert r2.passed, r2.all_errors()
+
+
+def test_tracking_reset_within_grace_is_warning(tmp_path):
+    """세션 초기 정착 리셋(유예 내) = 경고 + 통과 (clarification #12).
+    Quest 3 실측: 세션 시작 +93ms 에 reset 발화 — 시연 내용과 무관."""
+    path = write_synthetic_episode(
+        tmp_path, SyntheticSpec(duration_s=5.0, hz=30, jitter_ns=0,
+                                tracking_reset_at_s=0.5))
+    ep = Episode.load(path)
+    r = ep.validate()
+    assert r.passed, r.all_errors()
+    assert any("tracking_reset" in w and "유예" in w for w in r.warnings)
+    # 유예 0 이면 종전대로 실격
+    r2 = ep.validate(QCConfig(tracking_reset_grace_s=0.0))
+    assert not r2.passed
 
 
 def test_missing_clock_sync_adopted_fails(episode):

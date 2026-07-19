@@ -90,6 +90,11 @@ function recWrite(packetBuf) {
   recHandle.write(framed, { at: recOffset });
   recOffset += framed.byteLength;
   stats.rec_written++;
+  // 메인(local_rec)의 카운트 최신성 확보 — 세션 종료 요약/meta 의
+  // cam_packets 지연을 ≤1초로 (10초 stats 만으로는 크게 뒤처짐, 실측 288/532)
+  if (stats.rec_written % 30 === 0) {
+    postMessage({ type: 'rec_progress', written: stats.rec_written });
+  }
   const now = pageNowMs();
   if (now - recLastFlush >= 1000) {       // crash-safe 주기 flush
     recHandle.flush();

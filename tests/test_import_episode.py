@@ -184,13 +184,24 @@ def test_cam_seq_gap_reported(tmp_path):
 
 
 def test_tracking_reset_still_fails_qc(tmp_path):
-    """R4 실격이 임포트 경로로 가려지지 않아야 함."""
+    """R4 실격(유예 이후 리셋)이 임포트 경로로 가려지지 않아야 함."""
     pose = tmp_path / "pose.a2.jsonl"
-    record_jsonl(str(pose), SyntheticSpec(duration_s=2.0, hz=30, jitter_ns=0,
-                                          tracking_reset_at_s=1.0))
+    record_jsonl(str(pose), SyntheticSpec(duration_s=5.0, hz=30, jitter_ns=0,
+                                          tracking_reset_at_s=3.0))
     r = import_bundle(Bundle(pose=pose), tmp_path / "out")
     assert not r.passed
     assert any("tracking_reset" in e for e in r.qc_errors)
+
+
+def test_early_tracking_reset_passes_with_warning(tmp_path):
+    """세션 초기(유예 내) 리셋은 임포트 후에도 경고+통과."""
+    pose = tmp_path / "pose.a2.jsonl"
+    record_jsonl(str(pose), SyntheticSpec(duration_s=5.0, hz=30, jitter_ns=0,
+                                          tracking_reset_at_s=0.3))
+    r = import_bundle(Bundle(pose=pose), tmp_path / "out")
+    assert r.passed, r.qc_errors
+    report = Episode.load(r.path).validate()
+    assert any("유예" in w for w in report.warnings)
 
 
 def test_frame_writer_shared_unit(tmp_path):

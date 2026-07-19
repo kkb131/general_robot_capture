@@ -88,8 +88,7 @@ async function close(meta) {
   episodeId = null;
 }
 
-self.onmessage = async (ev) => {
-  const m = ev.data;
+async function handle(m) {
   try {
     if (m.type === 'open') await open(m.episodeId, m.meta);
     else if (m.type === 'a2_batch') {
@@ -104,4 +103,13 @@ self.onmessage = async (ev) => {
     // QuotaExceededError 등 — 메인 HUD 로 전달
     postMessage({ type: 'error', message: (e.name || '') + ': ' + e.message });
   }
+}
+
+// 메시지 처리 직렬화 — async 핸들러가 await 지점에서 인터리빙되면
+// a2_batch 의 meta(closed:false)가 close 의 meta(closed:true)를 나중에
+// 덮어쓰는 레이스 발생 (실기에서 closed:false 로 관측됨). 체인으로 순서 보장.
+let chain = Promise.resolve();
+self.onmessage = (ev) => {
+  const m = ev.data;
+  chain = chain.then(() => handle(m));
 };

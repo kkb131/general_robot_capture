@@ -85,6 +85,15 @@ p = synthetic.write_synthetic_episode(root, synthetic.SyntheticSpec(duration_s=1
     validator 는 adopted 가 non-null 이면 통과한다. ENV-B 로더는
     `method == "single_device"` 이면 오프셋 보정을 생략하면 된다.
 
+12. **초기 정착 tracking_reset 유예** (R4 해석): XR 런타임은 세션 시작
+    직후 reference space 를 정착시키며 reset 을 발화할 수 있다
+    (Quest 3 실측: 세션 시작 +93ms). R4 의 의도는 **시연 중** W 불연속이므로,
+    validator 는 첫 pose 샘플로부터 `tracking_reset_grace_s`(기본 2.0s) 이내의
+    리셋을 실격 대신 **경고**로 처리한다. 경고에는 리셋 이전 프레임 수가
+    기록되며, **소비자(ENV-B 로더)는 유예 리셋 이전 프레임을 스킵해야 한다**
+    (해당 프레임들은 다른 W 기준). 유예 이후의 리셋은 종전대로 실격.
+    `QCConfig(tracking_reset_grace_s=0)` 으로 종전 동작 복원 가능.
+
 ## 크래시 안전 계약
 
 - 기록 중 디렉토리는 `<id>.partial/`, 10초 주기 part parquet 배출.
