@@ -159,7 +159,9 @@ episode_YYYYMMDD_HHMMSS_xxxxxx/
 ## 8. 단독 수집 모드 (PC 없이 — standalone PoC)
 
 PC 연결 없이 헤드셋 브라우저가 **OPFS 로컬 저장소**에 기록하고, 나중에
-USB 로 파일을 옮기는 모드. (근거/한계: docs/standalone_capture_feasibility.md)
+USB 로 파일을 옮기는 모드.
+**→ 전용 상세 매뉴얼: [STANDALONE_GUIDE.md](STANDALONE_GUIDE.md)**
+(아래는 압축 요약. 근거/한계: docs/standalone_capture_feasibility.md)
 
 ### 절차
 
