@@ -110,14 +110,14 @@ python3 -m host.session_manager repl        # 대화형 (s/x/f/i/a/q)
 python3 -m tools.inspect_episode data/episodes/episode_...
 #   → <episode>/derived/inspect/*.png + summary.txt
 
-# HTML QC 리포트 (브라우저로 열기)
-python3 -m host.qc data/episodes/episode_... 
-#   → <episode>/derived/qc_report.html
+# HTML QC 리포트 — --serve 로 브라우저에서 바로 열기 (도커 환경 권장)
+python3 -m host.qc data/episodes/episode_... --serve
+#   → http://localhost:8088/qc_report.html (VSCode 포트 자동 포워딩)
 
-# (rerun 이 되는 환경이라면) 3D 재생
-python3 -m tools.replay_viz data/episodes/episode_...
-python3 -m tools.replay_viz data/episodes/episode_... --save ep.rrd  # 파일로 저장해
-#   rerun 뷰어가 있는 다른 PC 에서 열기
+# 3D 동기 재생 (pose+핸드+pinch+영상 한 타임라인) — rerun 웹 뷰어
+python3 -m tools.replay_viz data/episodes/episode_... --web
+#   → http://localhost:9090 을 호스트 브라우저로 열기
+python3 -m tools.replay_viz data/episodes/episode_... --save ep.rrd  # 다른 PC 용
 ```
 
 정상 에피소드의 모습:

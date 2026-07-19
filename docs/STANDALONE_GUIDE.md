@@ -209,15 +209,46 @@ python3 -m tools.import_episode ~/캡처_0719 --out data/episodes \
 
 종료 코드: 전부 PASSED 면 0, 하나라도 FAILED 면 1 (스크립트 연동용).
 
-### 5.4 변환 결과 확인
+### 5.4 변환 결과 확인 / 분석 (pose·영상 동기 재생)
+
+**① rerun 웹 뷰어 (권장 — 일반적인 로보틱스 분석 도구, LeRobot 도 내부적으로 사용)**
 
 ```bash
-# 요약 + 궤적/파지/영상 프레임 이미지 (rerun 불필요)
-python3 -m tools.inspect_episode data/episodes/episode_20260719_143012_a3f2c1
-
-# HTML QC 리포트
-python3 -m host.qc data/episodes/episode_20260719_143012_a3f2c1
+pip install rerun-sdk        # 최초 1회
+python3 -m tools.replay_viz data/episodes/episode_... --web
 ```
+
+출력된 `http://localhost:9090` 을 **호스트 브라우저로 열면** 3D 궤적 +
+핸드 조인트 + pinch 그래프 + 영상이 **하나의 타임라인**에 동기 재생됩니다
+(하단 타임라인을 드래그하면 pose 와 영상이 함께 움직임). 도커/원격(VSCode)
+환경이면 포트가 자동 포워딩됩니다 — 안 열리면 VSCode 하단 PORTS 탭에서
+9090 을 추가하세요. 다른 PC 로 가져가려면 `--save ep.rrd` 로 저장 후 그
+PC 에서 `rerun ep.rrd`.
+
+**② HTML QC 리포트 열기**
+
+```bash
+python3 -m host.qc data/episodes/episode_... --serve
+# → http://localhost:8088/qc_report.html 을 호스트 브라우저로 열기
+```
+
+(`--serve` 없이 실행하면 `<에피소드>/derived/qc_report.html` 파일만 생성
+됩니다 — 이 파일을 브라우저로 직접 열어도 됩니다. 도커 안이라 더블클릭이
+안 되면 위 `--serve` 방식을 쓰세요.)
+
+**③ 정적 이미지 요약 (브라우저 없이 빠르게)**
+
+```bash
+python3 -m tools.inspect_episode data/episodes/episode_...
+# → derived/inspect/*.png (궤적/파지/레이트/영상 프레임 시트) + summary.txt
+```
+
+**참고 — HuggingFace LeRobot 은?** LeRobot 의 시각화 도구
+(`visualize_dataset`)도 rerun 을 백엔드로 씁니다. 즉 ①이 같은 화면입니다.
+LeRobot **데이터셋 포맷으로의 변환**은 학습 파이프라인에 물릴 때(Stage 1+,
+데이터 컴파일러의 출력 타깃 후보) 의미가 있으며, 지금의 원시 QC 분석에는
+①~③ 이 적합합니다. 필요 시 canonical→LeRobotDataset 변환기를 추가할 수
+있습니다.
 
 변환된 에피소드는 스트리밍 수집분과 **완전히 동일한 형식**입니다 — 다만
 `clock_sync.json` 의 method 가 `single_device` 입니다 (단일 기기 기록이라

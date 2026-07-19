@@ -40,9 +40,10 @@ python3 -m host.recorder --out data/episodes [--cam uvc:0]
 python3 -m host.session_manager start --task pick_and_place --hints on
 python3 -m host.session_manager stop
 
-# QC / 뷰어
-python3 -m host.qc <episode_dir> --html report.html
-python3 -m tools.replay_viz <episode_dir>            # rerun-sdk 필요
+# QC / 뷰어 (도커에서는 웹 모드 사용)
+python3 -m host.qc <episode_dir> --serve             # 리포트 http://localhost:8088
+python3 -m tools.replay_viz <episode_dir> --web      # rerun 웹 http://localhost:9090
+python3 -m tools.inspect_episode <episode_dir>       # 정적 PNG (rerun 불필요)
 ```
 
 ## 구조 메모 (스펙 A1 대비 추가분)

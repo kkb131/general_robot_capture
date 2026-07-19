@@ -238,12 +238,35 @@ def write_html_report(episode_dir, out_html=None, out_json=None,
     return out_html
 
 
+def _serve_report(html_path: Path, port: int) -> None:
+    """리포트 디렉토리를 HTTP 로 서빙 — 도커/원격 환경에서 브라우저로 열기."""
+    import functools
+    import http.server
+
+    directory = str(html_path.parent)
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler,
+                                directory=directory)
+    httpd = http.server.ThreadingHTTPServer(("0.0.0.0", port), handler)
+    print("=" * 60)
+    print("  QC 리포트:  http://localhost:%d/%s" % (port, html_path.name))
+    print("  (VSCode 원격이면 포트 자동 포워딩 — 호스트 브라우저로 열기)")
+    print("=" * 60)
+    print("종료: Ctrl+C")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="에피소드 QC 리포트 (T-A8)")
     ap.add_argument("episode_dir")
     ap.add_argument("--html", default=None)
     ap.add_argument("--json", dest="json_out", default=None)
     ap.add_argument("--allow-tracking-reset", action="store_true")
+    ap.add_argument("--serve", action="store_true",
+                    help="리포트를 HTTP 로 서빙해 브라우저에서 바로 열기")
+    ap.add_argument("--port", type=int, default=8088)
     args = ap.parse_args()
 
     cfg = QCConfig(allow_tracking_reset=args.allow_tracking_reset)
@@ -253,6 +276,9 @@ def main() -> None:
     if not report.passed:
         for err in report.all_errors():
             print("  ERROR:", err)
+    if args.serve:
+        _serve_report(Path(out), args.port)
+    if not report.passed:
         raise SystemExit(1)
 
 
