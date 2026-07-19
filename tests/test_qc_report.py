@@ -29,8 +29,8 @@ def test_html_report_generated(episode):
 
 def test_html_report_failed_episode(tmp_path):
     ep = write_synthetic_episode(
-        tmp_path, SyntheticSpec(duration_s=2.0, hz=30,
-                                tracking_reset_at_s=1.0))
+        tmp_path, SyntheticSpec(duration_s=5.0, hz=30,
+                                tracking_reset_at_s=3.0))   # 유예(2s) 밖 → 실격
     out = write_html_report(ep, out_html=tmp_path / "r.html",
                             out_json=tmp_path / "r.json")
     body = out.read_text(encoding="utf-8")
@@ -48,8 +48,8 @@ def test_qc_cli_exit_codes(episode, tmp_path):
         sys.argv = ["qc", str(episode)]
         qc.main()                             # passed → 정상 종료
         bad = write_synthetic_episode(
-            tmp_path / "bad", SyntheticSpec(duration_s=1.0, hz=30,
-                                            tracking_reset_at_s=0.5))
+            tmp_path / "bad", SyntheticSpec(duration_s=5.0, hz=30,
+                                            tracking_reset_at_s=3.0))
         sys.argv = ["qc", str(bad)]
         with pytest.raises(SystemExit):
             qc.main()
