@@ -41,11 +41,35 @@ function liveLog(line) {
 // ── 시간 (t_xr_ns) ────────────────────────────────────────────────────
 function nowNs() { return Math.round(performance.now() * 1e6); }
 
-// ── WS 클라이언트 ─────────────────────────────────────────────────────
+// ── WS 클라이언트 / 데이터 싱크 ───────────────────────────────────────
 const URL_PARAMS = new URLSearchParams(location.search);
 const WS_URL = URL_PARAMS.get('ws') || 'ws://localhost:8765/ws';
+// 모드 (?mode=stream|local|both): stream=WS 스트리밍(현행), local=OPFS
+// 로컬 기록(단독 수집 — PC 불필요), both=병행. local_rec.js 참조.
+const MODE = ['stream', 'local', 'both'].includes(URL_PARAMS.get('mode'))
+  ? URL_PARAMS.get('mode') : 'stream';
 let ws = null;
 let wsSent = 0, wsFailures = 0;
+
+// float 6자리 반올림 (µm 정밀도) — pose jsonl 용량 2.5-3× 절감 + WS 대역폭 절감
+function _round6(k, v) {
+  return (typeof v === 'number' && !Number.isInteger(v))
+    ? Math.round(v * 1e6) / 1e6 : v;
+}
+
+// frame/event 공용 싱크: 모드에 따라 WS 송신 및/또는 로컬 기록 라우팅.
+// (hello/sync_pong 은 WS 전용이라 wsSend 를 직접 사용 — 로컬 파일의 hello
+//  라인은 local_rec.episodeStart 가 기록)
+function emit(obj) {
+  const str = JSON.stringify(obj, _round6);
+  if (MODE !== 'local') {
+    if (!ws || ws.readyState !== WebSocket.OPEN) { wsFailures++; }
+    else { try { ws.send(str); wsSent++; } catch (e) { wsFailures++; } }
+  }
+  if (MODE !== 'stream' && window.localRec) {
+    window.localRec.push(str, obj.type);
+  }
+}
 
 function wsState() { return ws ? ['connecting', 'open', 'closing', 'closed'][ws.readyState] : 'none'; }
 
@@ -70,7 +94,11 @@ function connectWS() {
     setTimeout(connectWS, 1000);
   });
 }
-connectWS();
+if (MODE !== 'local') {
+  connectWS();          // local 모드는 WS 미사용 (재연결 스팸 방지)
+} else {
+  setTimeout(() => liveLog('mode=local — WS 미연결, OPFS 로컬 기록 모드'), 0);
+}
 
 function wsSend(obj) {
   if (!ws || ws.readyState !== WebSocket.OPEN) { wsFailures++; return false; }
@@ -79,7 +107,7 @@ function wsSend(obj) {
 }
 
 function sendEvent(name, detail) {
-  wsSend({ type: 'event', t_xr_ns: nowNs(), name: name, detail: detail || '' });
+  emit({ type: 'event', t_xr_ns: nowNs(), name: name, detail: detail || '' });
   liveLog(`event → ${name} ${JSON.stringify(detail || '')}`);
 }
 
@@ -151,6 +179,8 @@ async function startSession(mode) {
     });
     liveLog('session started: ' + mode);
     if (window.camCapture) window.camCapture.notifySession(true, xrSession);
+    // 단독 수집: 에피소드 = XR 세션 (자동 시작)
+    if (window.localRec) window.localRec.episodeStart();
     xrSession.updateRenderState({ baseLayer: new XRWebGLLayer(xrSession, gl) });
 
     // W = 'local' 고정. 실패 시 세션 중단 (폴백 금지 — 스키마 §2.2).
@@ -188,6 +218,7 @@ async function startSession(mode) {
     });
     xrSession.addEventListener('end', () => {
       liveLog(`session ended (frames=${frameCount} ws.sent=${wsSent})`);
+      if (window.localRec) window.localRec.episodeEnd();
       if (window.camCapture) window.camCapture.notifySession(false, null);
       xrSession = null; xrRefSpace = null; gl = null;
       $btnVR.disabled = false; $btnAR.disabled = false; $btnEnd.disabled = true;
@@ -290,7 +321,10 @@ function onFrame(time, frame) {
     }
   }
 
-  wsSend(msg);
+  emit(msg);
+  // 로컬 기록 배치 flush — immersive 중 스로틀 없는 유일한 메인스레드
+  // 루프인 XR rAF 에서 구동 (메인스레드 타이머 금지 — Quest 실측 교훈)
+  if (window.localRec) window.localRec.tick();
 
   // HUD 1Hz
   const now = performance.now();

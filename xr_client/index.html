@@ -78,13 +78,40 @@
          style="width:100%;max-width:480px;background:#000;border:1px solid #333;
                 border-radius:6px;margin:8px 0"></video>
   <pre id="cam-hud">(camera idle)</pre>
+
+  <h2>5. 로컬 기록 / 반출 (단독 수집 — 모드: <span id="rec-mode">?</span>)</h2>
+  <p class="muted">
+    <code>?mode=local</code>(PC 없이 OPFS 로컬 기록) 또는 <code>?mode=both</code>
+    (스트리밍 병행). <b>에피소드 = XR 세션</b> — Enter AR 시 자동 시작,
+    세션 종료 시 자동 저장. 세션 전에 task 를 선택하고, 영상이 필요하면
+    §4 카메라를 먼저 Start. 반출: 내보내기 → Downloads → USB(MTP) → PC 에서
+    <code>python3 -m tools.import_episode ~/Downloads경로 --out data/episodes</code>
+  </p>
+  <label>task:
+    <select id="rec-task" style="font-size:18px;padding:6px">
+      <option value="pick_and_place">pick_and_place</option>
+      <option value="key_insertion">key_insertion</option>
+      <option value="valve">valve</option>
+      <option value="freeform">freeform</option>
+    </select>
+  </label>
+  <label style="margin-left:12px">operator:
+    <input id="rec-operator" placeholder="op01"
+           style="font-size:18px;padding:6px;width:8em">
+  </label>
+  <pre id="rec-summary">(마지막 에피소드 요약)</pre>
+  <div id="rec-list"><i>(불러오는 중…)</i></div>
+  <p id="rec-usage" class="muted"></p>
+  <button id="btn-rec-refresh" style="background:#444">목록 새로고침</button>
 </main>
 <script src="capture.js"></script>
 <script src="cam_capture.js"></script>
+<script src="local_rec.js"></script>
 <script>
   document.getElementById('btn-cam-probe').onclick = () => camCapture.probeFull();
   document.getElementById('btn-cam-start').onclick = () => camCapture.start();
   document.getElementById('btn-cam-stop').onclick  = () => camCapture.release();
+  document.getElementById('btn-rec-refresh').onclick = () => localRec.refreshList();
 </script>
 </body>
 </html>

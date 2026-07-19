@@ -65,6 +65,10 @@
   const MSTP_OK = typeof MediaStreamTrackProcessor !== 'undefined';
   let worker = null;
   let pipeline = 'none';      // 'worker' | 'main' | 'none'
+  // 단독 수집 모드 (?mode=local|both): cam_worker 가 OPFS cam.bin 에도 기록
+  const REC_MODE = ['local', 'both'].includes(P.get('mode'));
+  const WS_ENABLED = P.get('mode') !== 'local';
+  let pendingRecId = null;    // 에피소드 열림 상태 (워커 시작 전에도 유지)
 
   // ── 프로브 ───────────────────────────────────────────────────────────
   async function probeQuick() {
@@ -237,6 +241,10 @@
     // 폴백: 메인스레드 rVFC 경로 — ⚠ immersive 세션 중 극심한 스로틀링
     camLog('⚠ MediaStreamTrackProcessor 미지원 — 메인스레드 경로 ' +
            '(immersive 중 fps 붕괴 가능)');
+    if (REC_MODE) {
+      camLog('⚠ 메인스레드 경로는 OPFS 로컬 기록 미지원 — 이 기기에서는 ' +
+             '영상 없이 pose 만 기록됨');
+    }
     try {
       camWs = await _connectCamWs();
     } catch (e) {
@@ -262,23 +270,32 @@
       worker.onmessage = (ev) => {
         const m = ev.data;
         if (m.type === 'stats') {
-          camLog(`[worker] tx=${m.sent} skip[thr=${m.skip_throttle} ` +
-                 `inflight=${m.skip_inflight} buf=${m.skip_buffer}] err=${m.errors}`);
+          camLog(`[worker] tx=${m.sent} rec=${m.rec_written} ` +
+                 `skip[thr=${m.skip_throttle} inflight=${m.skip_inflight} ` +
+                 `buf=${m.skip_buffer}] err=${m.errors}`);
+        } else if (m.type === 'cam_config') {
+          if (window.localRec) window.localRec.onCamConfig(m.config);
+        } else if (m.type === 'rec_progress') {
+          if (window.localRec) window.localRec.onCamProgress(m.written);
         } else if (m.type === 'error') {
           camLog('[worker] ERROR: ' + m.message);
         } else if (m.type === 'stopped') {
-          camLog(`[worker] stopped (sent=${m.sent})`);
+          camLog(`[worker] stopped (sent=${m.sent} rec=${m.rec_written})`);
         }
       };
       worker.postMessage({
         type: 'start',
         readable: processor.readable,
         wsUrl: CAM_WS_URL,
+        wsEnabled: WS_ENABLED,
         outW: outW, outH: outH, fps: CAM_FPS, quality: CAM_Q,
         pageTimeOriginMs: performance.timeOrigin,
         label: track.label, settings: settings,
         tsSource: 'videoframe_anchor',
       }, [processor.readable]);
+      if (pendingRecId) {
+        worker.postMessage({ type: 'rec_open', episodeId: pendingRecId });
+      }
       streaming = true;
       pipeline = 'worker';
       camLog(`streaming start(worker): ${outW}x${outH} target ${CAM_FPS}fps ` +
@@ -418,10 +435,23 @@
     }
   }
 
+  // ── 단독 수집 연동 (local_rec.js 의 에피소드 lifecycle 에서 호출) ─────
+  function recOpen(episodeId) {
+    pendingRecId = episodeId;
+    if (worker) worker.postMessage({ type: 'rec_open', episodeId });
+    else if (REC_MODE) {
+      camLog('에피소드 열림 — 카메라 미시작 (영상 원하면 Start camera 먼저)');
+    }
+  }
+  function recClose() {
+    pendingRecId = null;
+    if (worker) worker.postMessage({ type: 'rec_close' });
+  }
+
   window.camCapture = {
     probeQuick, probeFull,
     start: startStreaming, stop: stopStreaming, release: releaseCamera,
-    notifySession,
+    notifySession, recOpen, recClose,
     status: () => ({ streaming, pipeline, tsSource, stats: { ...stats } }),
   };
 })();
